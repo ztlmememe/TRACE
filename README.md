@@ -1,18 +1,35 @@
-# Do What You Say: Towards Verifiable Reasoning for Scientific Editing
+<h1 align="center">TRACE</h1>
 
-**ICLR 2027** · [Datasets](https://huggingface.co/datasets/tianle233/TRACE) · [Checkpoints](https://huggingface.co/tianle233/TRACE) · [License](LICENSE) · [Citation](#citation)
+<p align="center">
+  <strong>Do What You Say: Towards Verifiable Reasoning for Scientific Editing</strong>
+</p>
 
-Tianle Zhang¹, Wanlong Fang¹², Jiaqi Zhu¹, Wen Tao¹, Ying-Peng Tang¹, Alvin Chan¹³⁴
+<p align="center">
+  Tianle Zhang<sup>1</sup>, Wanlong Fang<sup>1,2</sup>, Jiaqi Zhu<sup>1</sup>, Wen Tao<sup>1</sup>, Ying-Peng Tang<sup>1</sup>, Alvin Chan<sup>1,3,4</sup><br>
+  Nanyang Technological University, Singapore
+</p>
 
-Nanyang Technological University, Singapore<br>
-¹ College of Computing and Data Science<br>
-² Artificial Intelligence-X (AI-X) @ NTU, Interdisciplinary Graduate Programme<br>
-³ Lee Kong Chian School of Medicine<br>
-⁴ Centre of AI in Medicine (C-AIM)
+<p align="center">
+  <a href="https://openreview.net/forum?id=Dy3RZfaeEs"><img alt="ICLR 2027 paper on OpenReview" src="https://img.shields.io/badge/ICLR_2027-Paper-2865A6"></a>
+  <a href="https://huggingface.co/tianle233/TRACE"><img alt="Checkpoints on Hugging Face" src="https://img.shields.io/badge/Checkpoints-007C78?logo=huggingface"></a>
+  <a href="https://huggingface.co/datasets/tianle233/TRACE"><img alt="Datasets on Hugging Face" src="https://img.shields.io/badge/Datasets-B54E20?logo=huggingface"></a>
+</p>
 
-TRACE trains a model to state a checkable edit contract before generating an answer. The evaluators compare the contract with the input and generated output independently of task success.
+<p align="center">
+  <a href="figures/trace.png"><img src="figures/trace.png" width="100%" alt="TRACE trains a model to describe an edit before generating its answer. A verifier checks the stated edit against the output and can rank candidate answers by how well they match their stated edits."></a>
+</p>
 
-> **Codon release.** We have not obtained separate permission to redistribute CodonBERT data. We provide the construction code and [split indices](https://huggingface.co/datasets/tianle233/TRACE/tree/main/codon/splits) only. We do not release raw or augmented Codon examples or **any Codon model weights**.
+<p align="center">
+  <a href="#evaluate-a-released-checkpoint">Evaluate</a> ·
+  <a href="#train-tomg">Train</a> ·
+  <a href="#task-dependencies">Task setup</a> ·
+  <a href="LICENSE">License</a> ·
+  <a href="#citation">Citation</a>
+</p>
+
+**TRACE** trains a model to say what it will change and what it will preserve before it answers. Separate checks tell us whether the model made the edit it described and whether the result met the user’s goal.
+
+We don’t have permission to redistribute CodonBERT data, so we share the [build script](scripts/tasks/codon_edit/build_dataset.py) and [split indices](https://huggingface.co/datasets/tianle233/TRACE/tree/main/codon/splits) for Codon but no examples or model weights.
 
 ## Evaluate a released checkpoint
 
@@ -110,11 +127,9 @@ Default generation seeds are 42, 43 and 44. MUMO uses 256 output tokens for Answ
 
 The training code prioritizes the full supervised completion over a coexisting answer field, groups reference-dependent scores by input, and passes the source molecule to structural scoring. These corrections and the uniform MUMO limits can change a retraining or reevaluation compared with earlier runs. The release uses TRL 0.27.2 for the RePO interface. Checkpoint availability is listed in the [model file tree](https://huggingface.co/tianle233/TRACE/tree/main). A recipe does not imply that the corresponding weights are available.
 
-## License and acknowledgments
+## License
 
 The [MIT + NO CLAUDE license](LICENSE) applies to our original code and configurations. This license restricts use by the parties listed in Section 2. [RePO](https://github.com/tmlr-group/RePO), upstream dependencies, datasets and base models retain their respective terms. See the [dataset card](https://huggingface.co/datasets/tianle233/TRACE#sources-and-terms) and [model card](https://huggingface.co/tianle233/TRACE#licenses).
-
-We thank the authors of RePO, TOMG-Bench, MuMOInstruct, TDC, CodonBERT and Rhea. We acknowledge support from Singapore's Ministry of Education, National Research Foundation, AI Singapore, A*STAR and Nanyang Technological University, and computing resources from the [National Supercomputing Centre, Singapore](https://www.nscc.sg).
 
 ## Citation
 
@@ -124,6 +139,22 @@ We thank the authors of RePO, TOMG-Bench, MuMOInstruct, TDC, CodonBERT and Rhea.
   author={Zhang, Tianle and Fang, Wanlong and Zhu, Jiaqi and Tao, Wen and Tang, Ying-Peng and Chan, Alvin},
   booktitle={International Conference on Learning Representations},
   year={2027},
-  url={https://github.com/ztlmememe/TRACE}
+  url={https://openreview.net/forum?id=Dy3RZfaeEs}
 }
 ```
+
+<details>
+<summary>Author affiliations at Nanyang Technological University</summary>
+
+1. College of Computing and Data Science
+2. Artificial Intelligence-X (AI-X) @ NTU, Interdisciplinary Graduate Programme
+3. Lee Kong Chian School of Medicine
+4. Centre of AI in Medicine (C-AIM)
+
+</details>
+
+## Acknowledgments
+
+We thank the authors of RePO, TOMG-Bench, MuMOInstruct, TDC, CodonBERT and Rhea. We acknowledge support from Singapore's Ministry of Education, National Research Foundation, AI Singapore, A*STAR and Nanyang Technological University, and computing resources from the [National Supercomputing Centre, Singapore](https://www.nscc.sg).
+
+Thanks to Codex and GPT-6.3 Astra for helping me prepare the code and data for this release. Across several conversations, I cross-checked both against the original codebase, the paper, and data from earlier experiments. If you spot a mistake, please [let me know on GitHub](https://github.com/ztlmememe/TRACE/issues). I’ll do my best to fix it.
