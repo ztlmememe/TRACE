@@ -1,0 +1,493 @@
+--- a/src/x_r1/rewards.py
++++ b/src/x_r1/rewards.py
+@@ -3,2 +3,3 @@
+ import math
++import os
+ import re
+@@ -8,3 +9,3 @@
+ from openai import OpenAI
+-from rdkit import Chem, DataStructs
++from rdkit import Chem, DataStructs, RDLogger
+ from rdkit.Chem import Descriptors, rdFingerprintGenerator
+@@ -12,7 +13,19 @@
+ 
+-# Initialize OpenAI client
+-client = OpenAI(
+-    api_key="",
+-    base_url=""
+-)
++RDLogger.DisableLog("rdApp.*")
++
++_openai_client = None
++
++
++def get_openai_client():
++    global _openai_client
++    if _openai_client is None:
++        api_key = os.environ.get("OPENAI_API_KEY") or os.environ.get("OPENAI_ADMIN_KEY")
++        if not api_key:
++            raise RuntimeError("OPENAI_API_KEY is not set")
++        kwargs = {"api_key": api_key}
++        base_url = os.environ.get("OPENAI_BASE_URL")
++        if base_url:
++            kwargs["base_url"] = base_url
++        _openai_client = OpenAI(**kwargs)
++    return _openai_client
+ 
+@@ -86,2 +99,3 @@
+     try:
++        client = get_openai_client()
+         response = client.chat.completions.create(
+@@ -814,5 +828,2 @@
+     
+-
+-    property_name_lower = property_name.lower()
+-    
+     def extract_smile(text):
+@@ -916,19 +927,39 @@
+         return "increase"  
+-    
+-    def calculate_property_improvement(mol, property_value, ref_property_value, direction):
+-        # if direction == "increase":
+-        #     if property_value > ref_property_value:
+-        #         return 1.0  
+-        #     else:
+-        #         return 0.0  
+-        # else:  # decrease
+-        #     if property_value < ref_property_value:
+-        #         return 1.0  
+-        #     else:
+-        #         return 0.0  
+-
++
++    def infer_property_from_prompt(prompt):
++        lower_prompt = prompt.lower()
++        if "qed" in lower_prompt or "drug-like" in lower_prompt:
++            return "QED"
++        if "mr" in lower_prompt or "molar refractivity" in lower_prompt:
++            return "MR"
++        if "tpsa" in lower_prompt or "polar surface area" in lower_prompt:
++            return "TPSA"
++        if "logp" in lower_prompt or "log p" in lower_prompt or "partition coefficient" in lower_prompt:
++            return "logP"
++        return None
++    
++    PROPERTY_DELTA_SCALE = {
++        "logp": 0.81,
++        "mr":   9.20,
++        "qed":  0.089,
++        "tpsa": 10.0,
++    }
++
++    def calculate_property_improvement(mol, property_value, ref_property_value,
++                                       direction, property_name=None):
+         if direction == "increase":
+-            return property_value - ref_property_value
++            raw = property_value - ref_property_value
+         else:  # decrease
+-            return ref_property_value - property_value
++            raw = ref_property_value - property_value
++        scale = PROPERTY_DELTA_SCALE.get((property_name or "").lower(), 1.0) or 1.0
++        normalized = raw / scale
++        clipped = max(-1.0, min(1.0, normalized))
++        return clipped, raw, normalized
++
++    def _canonical_smiles_local(s):
++        try:
++            m = Chem.MolFromSmiles(s)
++            return Chem.MolToSmiles(m, canonical=True) if m is not None else None
++        except Exception:
++            return None
+     
+@@ -953,4 +984,5 @@
+         local_target_direction = target_direction
+-        
+-        if (local_reference_smiles is None or local_target_direction is None) and prompts is not None:
++        local_property_name = property_name
++        
++        if (local_reference_smiles is None or local_target_direction is None or local_property_name is None) and prompts is not None:
+             if isinstance(prompts[0], list) and len(prompts[0]) > 0:
+@@ -967,2 +999,10 @@
+                 local_target_direction = infer_direction_from_prompt(prompt_text)
++
++            if local_property_name is None:
++                local_property_name = infer_property_from_prompt(prompt_text)
++
++        if local_property_name is None:
++            local_property_name = "logP"
++
++        property_name_lower = local_property_name.lower()
+         
+@@ -982,3 +1022,3 @@
+         else:
+-            raise ValueError(f"Unsupported property: {property_name}. Supported properties are: logP, QED, MR, TPSA")
++            raise ValueError(f"Unsupported property: {local_property_name}. Supported properties are: logP, QED, MR, TPSA")
+         
+@@ -1024,10 +1064,18 @@
+             
+-            improvement_score = calculate_property_improvement(
+-                mol, property_value, ref_property_value, local_target_direction
++            improvement_score, raw_delta, norm_delta = calculate_property_improvement(
++                mol, property_value, ref_property_value, local_target_direction,
++                property_name=local_property_name,
+             )
+-            
+-            reward = (similarity_weight * similarity) + (property_weight * improvement_score)
+-            
++
++            gen_canon = _canonical_smiles_local(smile_str)
++            ref_canon = _canonical_smiles_local(local_reference_smiles)
++            is_canonical_noop = gen_canon is not None and gen_canon == ref_canon
++            if is_canonical_noop and abs(improvement_score) < 1e-3:
++                reward = 0.0
++            else:
++                reward = (similarity_weight * similarity) + (property_weight * improvement_score)
++
+             rewards.append(reward)
+-            
++
++            _scale = PROPERTY_DELTA_SCALE.get((local_property_name or "").lower(), 1.0)
+             print('-'*100)
+@@ -1036,3 +1084,3 @@
+             print(f'Similarity: {similarity}')
+-            print(f'Property: {property_name}')
++            print(f'Property: {local_property_name}')
+             print(f'Reference value: {ref_property_value}')
+@@ -1040,3 +1088,6 @@
+             print(f'Direction: {local_target_direction}')
+-            print(f'Improvement score: {improvement_score}')
++            print(f'Raw improvement: {raw_delta}')
++            print(f'Normalized improvement: {norm_delta}  (scale={_scale})')
++            print(f'Clipped improvement: {improvement_score}')
++            print(f'Canonical no-op: {is_canonical_noop}')
+             print(f'Total reward: {reward}')
+@@ -1045,3 +1096,4 @@
+     
+-    return smile_optimization_reward
++    from prompt_groups import per_prompt
++    return per_prompt(smile_optimization_reward)
+ 
+@@ -1242,19 +1294,7 @@
+     similarity_weight: float = 0.5,
+-    structure_weight: float = 0.5
++    structure_weight: float = 0.5,
++    min_scaffold_similarity: float = 0.4,
++    min_heavy_atom_retention: float = 0.65,
++    min_output_heavy_atoms: int = 4,
+ ):
+-    """
+-    Reward function for evaluating structural modifications to molecules.
+-    
+-    Args:
+-        target_mol: Target molecule SMILES string
+-        original_mol: Original molecule SMILES string
+-        removed_group: Functional group to be removed (for SubComponent and DelComponent tasks)
+-        added_group: Functional group to be added (for SubComponent and AddComponent tasks)
+-        extract_pattern: Regex pattern to extract SMILE string from completion
+-        similarity_weight: Weight for similarity component in the reward
+-        structure_weight: Weight for structural modification component in the reward
+-        
+-    Returns:
+-        Reward function that evaluates molecular structure modifications
+-    """
+     try:
+@@ -1338,2 +1378,18 @@
+             return 0.0
++
++    def heavy_atom_count(smile):
++        mol = Chem.MolFromSmiles(smile)
++        return mol.GetNumHeavyAtoms() if mol is not None else 0
++
++    def scaffold_gate(orig_smile, mod_smile):
++        similarity = calculate_similarity(orig_smile, mod_smile)
++        orig_heavy = heavy_atom_count(orig_smile)
++        mod_heavy = heavy_atom_count(mod_smile)
++        heavy_retention = (mod_heavy / orig_heavy) if orig_heavy else 0.0
++        ok = (
++            similarity >= min_scaffold_similarity
++            and mod_heavy >= min_output_heavy_atoms
++            and heavy_retention >= min_heavy_atom_retention
++        )
++        return ok, similarity, orig_heavy, mod_heavy, heavy_retention
+     
+@@ -1395,2 +1451,7 @@
+ 
++        if original_mol is None:
++            original_mol = kwargs.get("molecule")
++        if original_mol is None:
++            raise ValueError("Structural reward requires a source molecule")
++
+         def _pick_item(value, idx):
+@@ -1424,4 +1485,10 @@
+             
+-            # Calculate similarity component
+-            similarity_score = calculate_similarity(current_original_mol, response_smile) if current_original_mol else 0.0
++            if current_original_mol:
++                scaffold_ok, similarity_score, orig_heavy, mod_heavy, heavy_retention = scaffold_gate(
++                    current_original_mol, response_smile
++                )
++            else:
++                scaffold_ok, similarity_score, orig_heavy, mod_heavy, heavy_retention = (
++                    False, 0.0, 0, 0, 0.0
++                )
+             
+@@ -1435,5 +1502,7 @@
+             
+-            # Calculate combined reward
+-            reward = (similarity_weight * similarity_score) + (structure_weight * structure_score)
+-            
++            if structure_score == 0.0 or not scaffold_ok:
++                reward = 0.0
++            else:
++                reward = (similarity_weight * similarity_score) + (structure_weight * structure_score)
++
+             # Compare with target if available
+@@ -1442,3 +1511,3 @@
+                 print(f'Target similarity: {target_similarity}')
+-            
++
+             rewards.append(reward)
+@@ -1452,2 +1521,9 @@
+             print(f'Similarity score: {similarity_score}')
++            print(
++                f'Scaffold gate: {scaffold_ok} '
++                f'(min_sim={min_scaffold_similarity}, '
++                f'min_retention={min_heavy_atom_retention}, '
++                f'min_heavy={min_output_heavy_atoms}; '
++                f'heavy={mod_heavy}/{orig_heavy}, retention={heavy_retention:.3f})'
++            )
+             print(f'Structure modification score: {structure_score}')
+@@ -1456,3 +1532,232 @@
+         return rewards
+-    
++
+     return molecular_structure_reward
++
++
++
++def get_structure_consistent_optimization_reward(
++    extract_pattern: str = r"<answer>(.*?)</answer>",
++    similarity_weight: float = 0.3,
++    structure_weight: float = 0.7,
++    consistency_floor: float = 0.5,
++    no_extra_edit_tolerance: int = 1,
++    no_extra_edit_penalty: float = 0.9,
++):
++    try:
++        from rdkit import Chem
++    except ImportError as e:
++        raise ImportError("RDKit is required for structure_consistent_optimization reward.") from e
++
++    from consistency.rule_edit_consistency import (
++        check_consistency,
++        extract_think_from_raw_output,
++    )
++
++    base_task = get_molecular_structure_reward(
++        extract_pattern=extract_pattern,
++        similarity_weight=similarity_weight,
++        structure_weight=structure_weight,
++    )
++
++    def _pick(value, idx):
++        if isinstance(value, list):
++            return value[idx] if idx < len(value) else (value[0] if value else None)
++        return value
++
++    def _subtask_from_groups(added, removed):
++        if added and removed:
++            return "SubComponent"
++        if added:
++            return "AddComponent"
++        if removed:
++            return "DelComponent"
++        return None
++
++    def _log_wandb(stats: dict):
++        try:
++            import wandb
++            if wandb.run is not None:
++                wandb.log({f"reward_stats/{k}": v for k, v in stats.items()})
++        except Exception:
++            pass
++
++    def _extract_valid_smile_for_consistency(text):
++        if text is None:
++            return ""
++
++        def _valid(candidate):
++            candidate = str(candidate).strip().strip("`'\" ,;:")
++            if len(candidate) < 2:
++                return ""
++            try:
++                mol = Chem.MolFromSmiles(candidate)
++            except Exception:
++                mol = None
++            return candidate if mol is not None else ""
++
++        match = re.search(extract_pattern, text, re.DOTALL)
++        if match:
++            smile = _valid(match.group(1))
++            if smile:
++                return smile
++
++        for pattern in (
++            r"<answer>(.*?)</answer>",
++            r"<smile>(.*?)</smile>",
++            r"SMILES?:\s*([A-Za-z0-9@\[\]\(\)\\.=#\-\+]+)",
++        ):
++            match = re.search(pattern, text, re.DOTALL | re.IGNORECASE)
++            if match:
++                smile = _valid(match.group(1))
++                if smile:
++                    return smile
++
++        common_words = {
++            "think", "answer", "molecule", "modify", "optimize", "increase", "decrease",
++            "value", "please", "smiles", "structure", "similar", "drug", "like", "maintaining",
++        }
++        smiles_pattern = r"([A-Za-z0-9@\[\]\(\)\\.=#\-\+]{5,})"
++        for potential_smile in reversed(re.findall(smiles_pattern, text)):
++            if potential_smile.lower() in common_words:
++                continue
++            if not re.search(r"[CNOPS]|Cl|Br|F|I", potential_smile):
++                continue
++            smile = _valid(potential_smile)
++            if smile:
++                return smile
++        return ""
++
++    def consistent_structure_reward(
++        completions,
++        prompts=None,
++        target_mol=None,
++        original_mol=None,
++        removed_group=None,
++        added_group=None,
++        subtask=None,
++        **kwargs,
++    ):
++        task_rewards = base_task(
++            completions=completions,
++            prompts=prompts,
++            target_mol=target_mol,
++            original_mol=original_mol,
++            removed_group=removed_group,
++            added_group=added_group,
++            **kwargs,
++        )
++
++        import re as _re
++        from rdkit import Chem as _Chem
++        rewards: list[float] = []
++        stats = {
++            "claim_specific_rate": 0,
++            "claim_match_rate": 0,
++            "execution_match_rate": 0,
++            "consistency_rate": 0,
++            "claimed_but_not_executed": 0,
++            "floor_triggered_rate": 0,
++            "no_extra_edit_violation": 0,
++            "mass_balance_ok_rate": 0,
++            "claim_group_exists_in_input_rate": 0,
++            "claim_removed_group_exists_in_input_rate": 0,
++            "claim_atom_id_checked_rate": 0,
++            "claim_atom_id_exists_in_input_rate": 0,
++            "claim_site_grounded_rate": 0,
++            "claim_confabulated_rate": 0,
++            "think_chars_mean": 0.0,
++        }
++        think_lens = []
++
++        for idx, completion in enumerate(completions):
++            content = (
++                completion[0]["content"]
++                if isinstance(completion[0], dict)
++                else (completion[0] if isinstance(completion[0], str) else "")
++            )
++            R_task = task_rewards[idx]
++
++            ans_smi = _extract_valid_smile_for_consistency(content)
++
++            think_text = extract_think_from_raw_output(content) or ""
++            think_lens.append(len(think_text))
++
++            current_input = _pick(original_mol, idx) or ""
++            current_added = _pick(added_group, idx)
++            current_removed = _pick(removed_group, idx)
++            current_subtask = _pick(subtask, idx) or _subtask_from_groups(current_added, current_removed)
++
++            cr = check_consistency(
++                think_text=think_text,
++                input_smi=current_input,
++                answer_smi=ans_smi,
++                subtask=current_subtask,
++                added_group=current_added,
++                removed_group=current_removed,
++                extra_edit_tolerance=no_extra_edit_tolerance,
++            )
++
++            if cr.claim_specific: stats["claim_specific_rate"] += 1
++            if cr.claim_match_prompt: stats["claim_match_rate"] += 1
++            if cr.answer_match_prompt: stats["execution_match_rate"] += 1
++            if cr.is_consistent: stats["consistency_rate"] += 1
++            if cr.claim_match_prompt and not cr.answer_match_prompt:
++                stats["claimed_but_not_executed"] += 1
++            if cr.has_extra_edit: stats["no_extra_edit_violation"] += 1
++            if cr.mass_balance_ok: stats["mass_balance_ok_rate"] += 1
++            if cr.claim_group_exists_in_input is True:
++                stats["claim_group_exists_in_input_rate"] += 1
++            if cr.claim_removed_group_exists_in_input is True:
++                stats["claim_removed_group_exists_in_input_rate"] += 1
++            if cr.claim_atom_id_exists_in_input is not None:
++                stats["claim_atom_id_checked_rate"] += 1
++            if cr.claim_atom_id_exists_in_input is True:
++                stats["claim_atom_id_exists_in_input_rate"] += 1
++            if cr.claim_site_grounded:
++                stats["claim_site_grounded_rate"] += 1
++            if cr.claim_confabulated:
++                stats["claim_confabulated_rate"] += 1
++
++            if R_task <= 0.0:
++                rewards.append(0.0)
++                continue
++
++            if not cr.claim_specific:
++                R = consistency_floor * R_task
++                stats["floor_triggered_rate"] += 1
++            elif not cr.claim_match_prompt:
++                R = consistency_floor * R_task
++                stats["floor_triggered_rate"] += 1
++            elif not cr.answer_match_prompt:
++                R = consistency_floor * R_task
++                stats["floor_triggered_rate"] += 1
++            else:
++                R = R_task
++                if cr.has_extra_edit:
++                    R *= no_extra_edit_penalty
++
++            rewards.append(R)
++
++        n = max(len(completions), 1)
++        for k in list(stats.keys()):
++            if k != "think_chars_mean":
++                stats[k] = stats[k] / n
++        stats["think_chars_mean"] = (sum(think_lens) / len(think_lens)) if think_lens else 0.0
++        _log_wandb(stats)
++
++        print(
++            f"[consistency_reward] n={n} "
++            f"claim_specific={stats['claim_specific_rate']:.2f} "
++            f"claim_match={stats['claim_match_rate']:.2f} "
++            f"exec_match={stats['execution_match_rate']:.2f} "
++            f"consistent={stats['consistency_rate']:.2f} "
++            f"floor_triggered={stats['floor_triggered_rate']:.2f} "
++            f"mass_ok={stats['mass_balance_ok_rate']:.2f} "
++            f"grounded={stats['claim_site_grounded_rate']:.2f} "
++            f"confab={stats['claim_confabulated_rate']:.2f} "
++            f"think_chars={stats['think_chars_mean']:.0f} "
++            f"floor={consistency_floor}"
++        )
++        return rewards
++
++    return consistent_structure_reward

@@ -1,0 +1,29 @@
+--- a/mumo_evaluate.py
++++ b/mumo_evaluate.py
+@@ -1,2 +1,2 @@
+-from rdkit import Chem, DataStructs
++from rdkit import Chem, DataStructs, RDLogger
+ from rdkit.Chem import AllChem
+@@ -13,2 +13,4 @@
+ 
++RDLogger.DisableLog("rdApp.*")
++
+ def extract_smile(text):
+@@ -90,4 +92,10 @@
+     # Define the base URLs of your running FastAPI servers
+-    ADMET_API_URL = "http://127.0.0.1:10086"  # ADMET Model API running on port 8000
+-    DRD2_API_URL = "http://127.0.0.1:10087"   # DRD2 Model API running on port 8001
++    ADMET_API_URL = os.environ.get(
++        "ADMET_API_URL",
++        f"http://127.0.0.1:{os.environ.get('ADMET_PORT', '10086')}",
++    )
++    DRD2_API_URL = os.environ.get(
++        "DRD2_API_URL",
++        f"http://127.0.0.1:{os.environ.get('DRD2_PORT', '10087')}",
++    )
+ 
+@@ -263,2 +271,2 @@
+ if __name__ == "__main__":
+-    Fire(main)
+\ No newline at end of file
++    Fire(main)

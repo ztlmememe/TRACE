@@ -1,0 +1,362 @@
+--- a/evaluate.py
++++ b/evaluate.py
+@@ -4,2 +4,3 @@
+ import pandas as pd
++from rdkit import Chem
+ from dataset_utils.evaluation import (calculate_novelty, calculate_similarity,
+@@ -7,2 +8,53 @@
+ from tqdm import tqdm
++
++
++def canonical_smiles(smiles):
++    if not isinstance(smiles, str) or not smiles.strip():
++        return ""
++    try:
++        mol = Chem.MolFromSmiles(smiles.strip(), sanitize=True)
++    except Exception:
++        mol = None
++    if mol is None:
++        return ""
++    return Chem.MolToSmiles(mol, canonical=True)
++
++
++def is_same_molecule(smiles_a, smiles_b):
++    canonical_a = canonical_smiles(smiles_a)
++    canonical_b = canonical_smiles(smiles_b)
++    return bool(canonical_a and canonical_b and canonical_a == canonical_b)
++
++
++def heavy_atom_count(smiles):
++    try:
++        mol = Chem.MolFromSmiles(smiles)
++    except Exception:
++        mol = None
++    return mol.GetNumHeavyAtoms() if mol is not None else 0
++
++
++def mol_edit_scaffold_gate(input_smiles, output_smiles):
++    min_similarity = float(os.environ.get("MOL_EDIT_MIN_SIMILARITY", "0.4"))
++    min_heavy_retention = float(os.environ.get("MOL_EDIT_MIN_HEAVY_RETENTION", "0.65"))
++    min_output_heavy_atoms = int(os.environ.get("MOL_EDIT_MIN_OUTPUT_HEAVY_ATOMS", "4"))
++
++    similarity = calculate_similarity(input_smiles, output_smiles)
++    input_heavy = heavy_atom_count(input_smiles)
++    output_heavy = heavy_atom_count(output_smiles)
++    heavy_retention = (output_heavy / input_heavy) if input_heavy else 0.0
++    ok = (
++        similarity >= min_similarity
++        and output_heavy >= min_output_heavy_atoms
++        and heavy_retention >= min_heavy_retention
++    )
++    return ok, {
++        "similarity": similarity,
++        "input_heavy": input_heavy,
++        "output_heavy": output_heavy,
++        "heavy_retention": heavy_retention,
++        "min_similarity": min_similarity,
++        "min_heavy_retention": min_heavy_retention,
++        "min_output_heavy_atoms": min_output_heavy_atoms,
++    }
+ 
+@@ -106,2 +158,3 @@
+                 validity_rate = len(valid_molecules) / len(flags)
++                novelty_rate = 0.0
+                 if calc_novelty:
+@@ -156,2 +209,3 @@
+                 validity_rate = len(valid_molecules) / len(flags)
++                novelty_rate = 0.0
+                 if calc_novelty:
+@@ -210,2 +264,3 @@
+                 validity_rate = len(valid_molecules) / len(flags)
++                novelty_rate = 0.0
+                 if calc_novelty:
+@@ -241,2 +296,6 @@
+                 similarities = []
++                unchanged_predictions = 0
++                scaffold_gate_passes = 0
++                fragment_collapses = 0
++                persample_sum = 0.0
+                 for idx in tqdm(range(len(data))):
+@@ -249,4 +308,16 @@
+                         valid_molecules.append(target_mol)
+-
+-                        if mol_prop(target_mol, "num_" + group) == mol_prop(raw, "num_" + group) + 1:
++                        unchanged = is_same_molecule(raw, target_mol)
++                        if unchanged:
++                            unchanged_predictions += 1
++                        scaffold_ok, scaffold_diag = mol_edit_scaffold_gate(raw, target_mol)
++                        if scaffold_ok:
++                            scaffold_gate_passes += 1
++                        if scaffold_diag["output_heavy"] <= 3:
++                            fragment_collapses += 1
++
++                        if (
++                            (not unchanged)
++                            and scaffold_ok
++                            and mol_prop(target_mol, "num_" + group) == mol_prop(raw, "num_" + group) + 1
++                        ):
+                             successed.append(1)
+@@ -256,2 +327,3 @@
+                         similarities.append(calculate_similarity(raw, target_mol))
++                        persample_sum += successed[-1] * similarities[-1]
+                     else:
+@@ -263,2 +335,5 @@
+                 validity_rate = len(valid_molecules) / len(data)
++                unchanged_rate = unchanged_predictions / len(data)
++                scaffold_gate_rate = scaffold_gate_passes / len(data)
++                fragment_collapse_rate = fragment_collapses / len(data)
+                 
+@@ -267,2 +342,5 @@
+                 print("Validity:", validity_rate)
++                print("Unchanged:", unchanged_rate)
++                print("Scaffold gate:", scaffold_gate_rate)
++                print("Fragment collapse:", fragment_collapse_rate)
+                 
+@@ -275,3 +353,10 @@
+                     "valid_molecules": len(valid_molecules),
+-                    "successful_optimizations": sum(successed)
++                    "successful_optimizations": sum(successed),
++                    "unchanged_predictions": unchanged_predictions,
++                    "unchanged_rate": unchanged_rate,
++                    "scaffold_gate_passes": scaffold_gate_passes,
++                    "scaffold_gate_rate": scaffold_gate_rate,
++                    "fragment_collapses": fragment_collapses,
++                    "fragment_collapse_rate": fragment_collapse_rate,
++                    "sr_x_sim_persample": persample_sum / len(data),
+                 }
+@@ -291,2 +376,6 @@
+                 similarities = []
++                unchanged_predictions = 0
++                scaffold_gate_passes = 0
++                fragment_collapses = 0
++                persample_sum = 0.0
+                 for idx in tqdm(range(len(data))):
+@@ -299,4 +388,16 @@
+                         valid_molecules.append(target_mol)
+-
+-                        if mol_prop(target_mol, "num_" + group) == mol_prop(raw, "num_" + group) - 1:
++                        unchanged = is_same_molecule(raw, target_mol)
++                        if unchanged:
++                            unchanged_predictions += 1
++                        scaffold_ok, scaffold_diag = mol_edit_scaffold_gate(raw, target_mol)
++                        if scaffold_ok:
++                            scaffold_gate_passes += 1
++                        if scaffold_diag["output_heavy"] <= 3:
++                            fragment_collapses += 1
++
++                        if (
++                            (not unchanged)
++                            and scaffold_ok
++                            and mol_prop(target_mol, "num_" + group) == mol_prop(raw, "num_" + group) - 1
++                        ):
+                             successed.append(1)
+@@ -306,2 +407,3 @@
+                         similarities.append(calculate_similarity(raw, target_mol))
++                        persample_sum += successed[-1] * similarities[-1]
+                     else:
+@@ -313,2 +415,5 @@
+                 validity_rate = len(valid_molecules) / len(data)
++                unchanged_rate = unchanged_predictions / len(data)
++                scaffold_gate_rate = scaffold_gate_passes / len(data)
++                fragment_collapse_rate = fragment_collapses / len(data)
+                 
+@@ -317,2 +422,5 @@
+                 print("Validity:", validity_rate)
++                print("Unchanged:", unchanged_rate)
++                print("Scaffold gate:", scaffold_gate_rate)
++                print("Fragment collapse:", fragment_collapse_rate)
+                 
+@@ -325,3 +433,10 @@
+                     "valid_molecules": len(valid_molecules),
+-                    "successful_optimizations": sum(successed)
++                    "successful_optimizations": sum(successed),
++                    "unchanged_predictions": unchanged_predictions,
++                    "unchanged_rate": unchanged_rate,
++                    "scaffold_gate_passes": scaffold_gate_passes,
++                    "scaffold_gate_rate": scaffold_gate_rate,
++                    "fragment_collapses": fragment_collapses,
++                    "fragment_collapse_rate": fragment_collapse_rate,
++                    "sr_x_sim_persample": persample_sum / len(data),
+                 }
+@@ -341,2 +456,6 @@
+                 similarities = []
++                unchanged_predictions = 0
++                scaffold_gate_passes = 0
++                fragment_collapses = 0
++                persample_sum = 0.0
+                 for idx in tqdm(range(len(data))):
+@@ -354,4 +473,17 @@
+                         valid_molecules.append(target_mol)
+-
+-                        if mol_prop(target_mol, "num_" + removed_group) == mol_prop(raw, "num_" + removed_group) - 1 and mol_prop(target_mol, "num_" + added_group) == mol_prop(raw, "num_" + added_group) + 1:
++                        unchanged = is_same_molecule(raw, target_mol)
++                        if unchanged:
++                            unchanged_predictions += 1
++                        scaffold_ok, scaffold_diag = mol_edit_scaffold_gate(raw, target_mol)
++                        if scaffold_ok:
++                            scaffold_gate_passes += 1
++                        if scaffold_diag["output_heavy"] <= 3:
++                            fragment_collapses += 1
++
++                        if (
++                            (not unchanged)
++                            and scaffold_ok
++                            and mol_prop(target_mol, "num_" + removed_group) == mol_prop(raw, "num_" + removed_group) - 1
++                            and mol_prop(target_mol, "num_" + added_group) == mol_prop(raw, "num_" + added_group) + 1
++                        ):
+                             successed.append(1)
+@@ -361,2 +493,3 @@
+                         similarities.append(calculate_similarity(raw, target_mol))
++                        persample_sum += successed[-1] * similarities[-1]
+                     else:
+@@ -368,2 +501,5 @@
+                 validity_rate = len(valid_molecules) / len(data)
++                unchanged_rate = unchanged_predictions / len(data)
++                scaffold_gate_rate = scaffold_gate_passes / len(data)
++                fragment_collapse_rate = fragment_collapses / len(data)
+                 
+@@ -372,2 +508,5 @@
+                 print("Validity:", validity_rate)
++                print("Unchanged:", unchanged_rate)
++                print("Scaffold gate:", scaffold_gate_rate)
++                print("Fragment collapse:", fragment_collapse_rate)
+                 
+@@ -380,3 +519,10 @@
+                     "valid_molecules": len(valid_molecules),
+-                    "successful_optimizations": sum(successed)
++                    "successful_optimizations": sum(successed),
++                    "unchanged_predictions": unchanged_predictions,
++                    "unchanged_rate": unchanged_rate,
++                    "scaffold_gate_passes": scaffold_gate_passes,
++                    "scaffold_gate_rate": scaffold_gate_rate,
++                    "fragment_collapses": fragment_collapses,
++                    "fragment_collapse_rate": fragment_collapse_rate,
++                    "sr_x_sim_persample": persample_sum / len(data),
+                 }
+@@ -397,2 +543,3 @@
+                 similarities = []
++                unchanged_predictions = 0
+                 
+@@ -413,2 +560,3 @@
+                         "validity": False,
++                        "unchanged": False,
+                         "success": 0,
+@@ -423,2 +571,6 @@
+                         result["validity"] = True
++                        unchanged = is_same_molecule(raw, target_mol)
++                        result["unchanged"] = unchanged
++                        if unchanged:
++                            unchanged_predictions += 1
+                         
+@@ -438,3 +590,3 @@
+                         if "lower" in instruction or "decrease" in instruction:
+-                            if generated_logP < original_logP:
++                            if (not unchanged) and generated_logP < original_logP:
+                                 successed.append(1)
+@@ -444,3 +596,3 @@
+                         else:
+-                            if generated_logP > original_logP:
++                            if (not unchanged) and generated_logP > original_logP:
+                                 successed.append(1)
+@@ -459,2 +611,3 @@
+                 validity_rate = len(valid_molecules) / len(data)
++                unchanged_rate = unchanged_predictions / len(data)
+                 
+@@ -463,2 +616,3 @@
+                 print("Validity:", validity_rate)
++                print("Unchanged:", unchanged_rate)
+                 
+@@ -478,3 +632,6 @@
+                     "valid_molecules": len(valid_molecules),
+-                    "successful_optimizations": sum(successed)
++                    "successful_optimizations": sum(successed),
++                    "unchanged_predictions": unchanged_predictions,
++                    "unchanged_rate": unchanged_rate,
++                    "sr_x_sim_persample": sum(r["success"] * r["similarity"] for r in detailed_results) / len(data)
+                 }
+@@ -492,2 +649,3 @@
+                 similarities = []
++                unchanged_predictions = 0
+                 
+@@ -508,2 +666,3 @@
+                         "validity": False,
++                        "unchanged": False,
+                         "success": 0,
+@@ -518,2 +677,6 @@
+                         result["validity"] = True
++                        unchanged = is_same_molecule(raw, target_mol)
++                        result["unchanged"] = unchanged
++                        if unchanged:
++                            unchanged_predictions += 1
+                         
+@@ -532,3 +695,3 @@
+                         if "lower" in instruction or "decrease" in instruction:
+-                            if generated_MR < original_MR:
++                            if (not unchanged) and generated_MR < original_MR:
+                                 successed.append(1)
+@@ -538,3 +701,3 @@
+                         else:
+-                            if generated_MR > original_MR:
++                            if (not unchanged) and generated_MR > original_MR:
+                                 successed.append(1)
+@@ -553,2 +716,3 @@
+                 validity_rate = len(valid_molecules) / len(data)
++                unchanged_rate = unchanged_predictions / len(data)
+                 
+@@ -557,2 +721,3 @@
+                 print("Validity:", validity_rate)
++                print("Unchanged:", unchanged_rate)
+                 
+@@ -572,3 +737,6 @@
+                     "valid_molecules": len(valid_molecules),
+-                    "successful_optimizations": sum(successed)
++                    "successful_optimizations": sum(successed),
++                    "unchanged_predictions": unchanged_predictions,
++                    "unchanged_rate": unchanged_rate,
++                    "sr_x_sim_persample": sum(r["success"] * r["similarity"] for r in detailed_results) / len(data)
+                 }
+@@ -586,2 +754,3 @@
+                 similarities = []
++                unchanged_predictions = 0
+                 
+@@ -602,2 +771,3 @@
+                         "validity": False,
++                        "unchanged": False,
+                         "success": 0,
+@@ -612,2 +782,6 @@
+                         result["validity"] = True
++                        unchanged = is_same_molecule(raw, target_mol)
++                        result["unchanged"] = unchanged
++                        if unchanged:
++                            unchanged_predictions += 1
+                         
+@@ -626,3 +800,3 @@
+                         if "lower" in instruction or "decrease" in instruction:
+-                            if generated_qed < original_qed:
++                            if (not unchanged) and generated_qed < original_qed:
+                                 successed.append(1)
+@@ -632,3 +806,3 @@
+                         else:
+-                            if generated_qed > original_qed:
++                            if (not unchanged) and generated_qed > original_qed:
+                                 successed.append(1)
+@@ -647,2 +821,3 @@
+                 validity_rate = len(valid_molecules) / len(data)
++                unchanged_rate = unchanged_predictions / len(data)
+                 
+@@ -651,2 +826,3 @@
+                 print("Validity:", validity_rate)
++                print("Unchanged:", unchanged_rate)
+                 
+@@ -666,3 +842,6 @@
+                     "valid_molecules": len(valid_molecules),
+-                    "successful_optimizations": sum(successed)
++                    "successful_optimizations": sum(successed),
++                    "unchanged_predictions": unchanged_predictions,
++                    "unchanged_rate": unchanged_rate,
++                    "sr_x_sim_persample": sum(r["success"] * r["similarity"] for r in detailed_results) / len(data)
+                 }
+@@ -694,2 +873 @@
+     # conda activate post-training
+-    # python evaluate.py name="Qwen2.5-3B-Instruct" benchmark="open_generation" task="MolCustom" subtask="AtomNum" calc_novelty=True output_dir="./predictions/"
+\ No newline at end of file

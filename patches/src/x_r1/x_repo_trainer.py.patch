@@ -1,0 +1,991 @@
+--- a/src/x_r1/x_repo_trainer.py
++++ b/src/x_r1/x_repo_trainer.py
+@@ -1,2 +1,5 @@
++import json
++import os
+ import re
++import time
+ import warnings
+@@ -14,3 +17,3 @@
+ from datasets import Dataset, IterableDataset
+-from rdkit import Chem
++from rdkit import Chem, RDLogger
+ from torch import nn
+@@ -28,2 +31,4 @@
+                         unwrap_model_for_generation)
++
++RDLogger.DisableLog("rdApp.*")
+ from trl.trainer import GRPOTrainer
+@@ -31,2 +36,3 @@
+ from trl.trainer.grpo_config import GRPOConfig
++from trl.trainer.grpo_trainer import RepeatRandomSampler
+ from trl.trainer.utils import pad, selective_log_softmax
+@@ -41,2 +47,8 @@
+     import wandb
++
++from consistency.consistency_reward import compute_consistency_from_items
++from consistency.parser import parse_extractor_output
++from consistency.prompts import build_extractor_prompt
++from consistency.translator import claim_to_operation, edit_to_operation
++from consistency.verifier import mol_from_smiles
+ 
+@@ -100,2 +112,124 @@
+     return text # + f"<answer>{solution}</answer>"
++
++
++def replace_molxml_answer(text, solution):
++    solution = str(solution or "").strip()
++    if not solution:
++        return text
++
++    answer_pattern = r"(<answer>)(.*?)(</answer>)"
++    if re.search(answer_pattern, text, flags=re.DOTALL):
++        return re.sub(
++            answer_pattern,
++            lambda m: f"{m.group(1)}{solution}{m.group(3)}",
++            text,
++            count=1,
++            flags=re.DOTALL,
++        )
++
++    mol_pattern = r"<molecule>.*?</molecule>"
++    if re.search(mol_pattern, text, flags=re.DOTALL):
++        return re.sub(mol_pattern, solution, text, count=1, flags=re.DOTALL)
++
++    stripped = str(text or "").rstrip()
++    if stripped:
++        return f"{stripped}\n<answer>{solution}</answer>"
++    return f"<answer>{solution}</answer>"
++
++
++SMILES_TOKEN_RE = r"([A-Za-z0-9@\[\]\(\)\\/.=#\-\+%]+)"
++
++
++def is_valid_smiles(value):
++    if not isinstance(value, str):
++        return False
++    value = value.strip()
++    if not value:
++        return False
++    try:
++        return Chem.MolFromSmiles(value) is not None
++    except Exception:
++        return False
++
++
++def extract_smile_from_text(text):
++    if text is None:
++        return ""
++
++    for pattern in (
++        r"<answer>(.*?)</answer>",
++        r"<SMILES>(.*?)</SMILES>",
++        r"<smiles>(.*?)</smiles>",
++        r"<smile>(.*?)</smile>",
++        rf"SMILES?:\s*{SMILES_TOKEN_RE}",
++        rf"molecule:\s*{SMILES_TOKEN_RE}",
++    ):
++        match = re.search(pattern, text, re.DOTALL | re.IGNORECASE)
++        if match:
++            smile = match.group(1).strip()
++            try:
++                mol = Chem.MolFromSmiles(smile)
++                if mol is not None:
++                    return smile
++            except Exception:
++                pass
++
++    common_words = {
++        "think", "answer", "molecule", "modify", "optimize", "increase", "decrease",
++        "value", "please", "smiles", "structure", "similar", "drug-like", "maintaining",
++    }
++    smiles_pattern = r"([A-Za-z0-9@\[\]\(\)\\/.=#\-\+%]{5,})"
++    for match in re.finditer(smiles_pattern, text):
++        potential_smile = match.group(1).strip()
++        if potential_smile.lower() in common_words:
++            continue
++        if not re.search(r"[CNOPS]|Cl|Br|Fe|Si|Al|Ca|Mg|Na|Li|He|Ne|Ar|Kr|Xe|Rn", potential_smile):
++            continue
++        try:
++            mol = Chem.MolFromSmiles(potential_smile)
++            if mol is not None:
++                return potential_smile
++        except Exception:
++            continue
++    return ""
++
++
++def extract_input_smile_from_prompt_text(text):
++    if text is None:
++        return ""
++
++    prompt_patterns = (
++        rf"(?:please\s+)?(?:modify|optimize)\s+the\s+molecule\s+{SMILES_TOKEN_RE}\s+(?:to|for|with|and)\b",
++        rf"(?:input|source|original)\s+(?:molecule|SMILES?)\s*[:=]\s*{SMILES_TOKEN_RE}",
++        rf"\bmolecule\s+{SMILES_TOKEN_RE}\s+to\b",
++    )
++    for pattern in prompt_patterns:
++        match = re.search(pattern, text, re.IGNORECASE)
++        if match:
++            smile = match.group(1).strip().strip(".,;:")
++            if is_valid_smiles(smile):
++                return smile
++
++    return extract_smile_from_text(text)
++
++
++def extract_input_smile_from_example(example, prompt_text):
++    for key in ("molecule", "source_smiles", "input_smiles", "original_smiles"):
++        value = example.get(key)
++        if is_valid_smiles(value):
++            return value
++
++    metadata = example.get("meta-data") or example.get("metadata")
++    if isinstance(metadata, dict):
++        for key in ("source_smiles", "input_smiles", "molecule", "original_smiles"):
++            value = metadata.get(key)
++            if is_valid_smiles(value):
++                return value
++
++    problem = example.get("problem")
++    smile = extract_input_smile_from_prompt_text(problem)
++    if smile:
++        return smile
++
++    return extract_input_smile_from_prompt_text(prompt_text)
+ 
+@@ -119,2 +253,36 @@
+         yield
++
++
++def _repo_nan_diag_embed(label, model_like):
++    try:
++        m = model_like
++        for _ in range(5):
++            if hasattr(m, "module"):
++                m = m.module
++            else:
++                break
++        inner = getattr(m, "model", None) or m
++        embed = getattr(inner, "embed_tokens", None)
++        if embed is None and hasattr(inner, "model"):
++            embed = getattr(inner.model, "embed_tokens", None)
++        if embed is None:
++            print(f"[REPO-NaN-DIAG] {label}: embed_tokens NOT FOUND on {type(m).__name__}.{type(inner).__name__}", flush=True)
++            return
++        w = embed.weight
++        try:
++            import deepspeed
++            ctx = deepspeed.zero.GatheredParameters([w], modifier_rank=None, enabled=hasattr(w, "ds_id"))
++        except Exception:
++            from contextlib import nullcontext
++            ctx = nullcontext()
++        with ctx:
++            d = w.data
++            _nan = torch.isnan(d).sum().item()
++            _inf = torch.isinf(d).sum().item()
++            _total = d.numel()
++            _shape = tuple(d.shape)
++            _dtype = d.dtype
++        print(f"[REPO-NaN-DIAG] {label}: embed nan={_nan} inf={_inf} total={_total} shape={_shape} dtype={_dtype}", flush=True)
++    except Exception as e:
++        print(f"[REPO-NaN-DIAG] {label}: probe failed: {type(e).__name__}: {e}", flush=True)
+ 
+@@ -152,2 +320,6 @@
+         self.keep_final_answer = bool(getattr(args, "keep_final_answer", True))
++        self.repo_disable_rl_term = os.environ.get("REPO_DISABLE_RL_TERM", "0") == "1"
++        if self.repo_disable_rl_term:
++            print("[XGRPOTrainer] REPO_DISABLE_RL_TERM=1: dropping GRPO policy-gradient AND KL terms; "
++                  "training loss = s_loss only.", flush=True)
+ 
+@@ -155,3 +327,3 @@
+         # Trained model
+-        model_init_kwargs = args.model_init_kwargs or {}
++        model_init_kwargs = dict(args.model_init_kwargs or {})
+         if isinstance(model, str):
+@@ -169,7 +341,6 @@
+                 )
+-            # Disable caching if gradient checkpointing is enabled (not supported)
+-            model_init_kwargs["use_cache"] = (
+-                False if args.gradient_checkpointing else model_init_kwargs.get("use_cache")
+-            )
++            use_cache = False if args.gradient_checkpointing else model_init_kwargs.pop("use_cache", None)
+             model = AutoModelForCausalLM.from_pretrained(model, **model_init_kwargs)
++            if use_cache is not None and hasattr(model, "config"):
++                model.config.use_cache = use_cache
+         else:
+@@ -187,5 +358,8 @@
+ 
+-        # Enable gradient checkpointing if requested
+         if args.gradient_checkpointing:
+-            model = self._enable_gradient_checkpointing(model, args)
++            gradient_checkpointing_kwargs = getattr(args, "gradient_checkpointing_kwargs", None) or {}
++            model.gradient_checkpointing_enable(gradient_checkpointing_kwargs=gradient_checkpointing_kwargs)
++            if hasattr(model, "enable_input_require_grads"):
++                model.enable_input_require_grads()
++            model.config.use_cache = False
+ 
+@@ -267,3 +441,40 @@
+         self.num_generations = args.num_generations  # = G in the GRPO paper
++        self.logprob_forward_batch_size = int(getattr(args, "logprob_forward_batch_size", 0) or 0)
+         self.use_vllm = args.use_vllm
++        self.consistency_lambda = float(getattr(args, "consistency_lambda", 0.0) or 0.0)
++        self.consistency_start_step = max(0, int(getattr(args, "consistency_start_step", 0) or 0))
++        self.consistency_warmup_steps = max(0, int(getattr(args, "consistency_warmup_steps", 0) or 0))
++        self.consistency_format = str(getattr(args, "consistency_format", "xml") or "xml").lower()
++        if self.consistency_format not in {"xml", "json"}:
++            raise ValueError(f"Unsupported consistency_format={self.consistency_format}; expected xml or json")
++        self.consistency_extractor_model = (
++            getattr(args, "consistency_extractor_model", None) or model_id
++        )
++        self.consistency_extractor_backend = str(
++            getattr(args, "consistency_extractor_backend", "transformers") or "transformers"
++        ).lower()
++        if self.consistency_extractor_backend not in {"transformers", "vllm"}:
++            raise ValueError(
++                f"Unsupported consistency_extractor_backend={self.consistency_extractor_backend}; "
++                "expected transformers or vllm"
++            )
++        self.consistency_extractor_device = str(
++            getattr(args, "consistency_extractor_device", "auto") or "auto"
++        )
++        self.consistency_extractor_gpu_memory_utilization = float(
++            getattr(args, "consistency_extractor_gpu_memory_utilization", 0.55)
++        )
++        self.consistency_extractor_max_tokens = int(getattr(args, "consistency_extractor_max_tokens", 512))
++        self.consistency_extractor_batch_size = int(getattr(args, "consistency_extractor_batch_size", 0) or 0)
++        self.consistency_extractor_temperature = float(getattr(args, "consistency_extractor_temperature", 0.0))
++        self.consistency_extractor_top_p = float(getattr(args, "consistency_extractor_top_p", 1.0))
++        self.consistency_telemetry_path = getattr(args, "consistency_telemetry_path", None)
++        self.consistency_telemetry_limit = int(getattr(args, "consistency_telemetry_limit", 0) or 0)
++        self._consistency_telemetry_written = 0
++        self._last_consistency_stats = {}
++        self.consistency_llm = None
++        self.consistency_sampling_params = None
++        self.consistency_extractor_tokenizer = None
++        self.consistency_extractor_transformers_model = None
++        self.consistency_extractor_resolved_device = None
+ 
+@@ -325,2 +536,9 @@
+         set_seed(args.seed, device_specific=True)
++
++        if self.ref_model is not None:
++            if self.is_deepspeed_enabled:
++                self.ref_model = prepare_deepspeed(self.ref_model, self.accelerator)
++            else:
++                self.ref_model = self.accelerator.prepare_model(self.ref_model, evaluation_mode=True)
++            self.accelerator.wait_for_everyone()
+ 
+@@ -393,3 +611,90 @@
+                 pad_token_id=processing_class.pad_token_id,
++                remove_invalid_values=True,
++                renormalize_logits=True,
+             )
++
++        if self.consistency_lambda != 0.0:
++            if self.consistency_extractor_backend == "vllm" and not is_vllm_available():
++                raise ImportError(
++                    "vLLM is required for online RePO-Consistency extraction. "
++                    "Set consistency_lambda=0 to disable it."
++                )
++            if self.accelerator.is_main_process:
++                extractor_device = self.consistency_extractor_device
++                if extractor_device == "auto":
++                    if torch.cuda.device_count() == 1:
++                        extractor_device = "cuda:0"
++                    else:
++                        rollout_index = self.accelerator.num_processes if self.use_vllm else self.accelerator.num_processes - 1
++                        extractor_index = rollout_index + 1 if self.use_vllm else self.accelerator.num_processes
++                        extractor_device = f"cuda:{extractor_index}"
++                if extractor_device.split(":")[0] == "cuda" and int(extractor_device.split(":")[1]) >= torch.cuda.device_count():
++                    raise ValueError(
++                        f"The requested consistency extractor device ({extractor_device}) is not available. "
++                        "Use 4 GPUs for the default 2-train + 1-rollout + 1-extractor layout, or set "
++                        "--consistency_extractor_device explicitly."
++                    )
++                if extractor_device in {f"cuda:{idx}" for idx in range(self.accelerator.num_processes)}:
++                    warnings.warn(
++                        f"The consistency extractor device {extractor_device} overlaps with training devices. "
++                        "This can OOM unless intentional."
++                    )
++                self.consistency_extractor_resolved_device = extractor_device
++                if self.consistency_extractor_backend == "vllm":
++                    warnings.warn(
++                        "Running two vLLM engines in one training process can corrupt rollout generations. "
++                        "Use transformers backend or run the extractor as a separate service for production runs."
++                    )
++                    if self.use_vllm and extractor_device == getattr(self.args, "vllm_device", "auto"):
++                        warnings.warn(
++                            f"The consistency extractor device {extractor_device} matches the rollout vLLM device. "
++                            "Use a dedicated GPU for stable method runs."
++                        )
++                    world_size_patch = patch("torch.distributed.get_world_size", return_value=1)
++                    profiling_patch = patch(
++                        "vllm.worker.worker.Worker._assert_memory_footprint_increased_during_profiling", return_value=None
++                    )
++                    with world_size_patch, profiling_patch:
++                        self.consistency_llm = LLM(
++                            model=self.consistency_extractor_model,
++                            device=extractor_device,
++                            gpu_memory_utilization=self.consistency_extractor_gpu_memory_utilization,
++                            dtype=getattr(self.args, "vllm_dtype", "auto"),
++                            trust_remote_code=True,
++                            max_model_len=self.args.vllm_max_model_len,
++                        )
++                    self.consistency_sampling_params = SamplingParams(
++                        temperature=self.consistency_extractor_temperature,
++                        top_p=self.consistency_extractor_top_p,
++                        max_tokens=self.consistency_extractor_max_tokens,
++                    )
++                else:
++                    torch_dtype = model_init_kwargs.get("torch_dtype")
++                    if isinstance(torch_dtype, str) and torch_dtype != "auto":
++                        torch_dtype = getattr(torch, torch_dtype)
++                    elif torch_dtype == "auto" or torch_dtype is None:
++                        torch_dtype = torch.bfloat16
++                    self.consistency_extractor_tokenizer = AutoTokenizer.from_pretrained(
++                        self.consistency_extractor_model,
++                        padding_side="left",
++                        trust_remote_code=True,
++                    )
++                    if self.consistency_extractor_tokenizer.pad_token_id is None:
++                        self.consistency_extractor_tokenizer.pad_token = self.consistency_extractor_tokenizer.eos_token
++                    self.consistency_extractor_transformers_model = AutoModelForCausalLM.from_pretrained(
++                        self.consistency_extractor_model,
++                        revision=model_init_kwargs.get("revision"),
++                        trust_remote_code=True,
++                        attn_implementation=model_init_kwargs.get("attn_implementation"),
++                        torch_dtype=torch_dtype,
++                        use_cache=True,
++                    ).to(extractor_device)
++                    self.consistency_extractor_transformers_model.eval()
++                print(
++                    "[INFO] RePO-Consistency enabled: "
++                    f"lambda={self.consistency_lambda}, format={self.consistency_format}, "
++                    f"extractor_backend={self.consistency_extractor_backend}, "
++                    f"extractor_model={self.consistency_extractor_model}, extractor_device={extractor_device}"
++                )
++            self.accelerator.wait_for_everyone()
+ 
+@@ -403,8 +708,2 @@
+ 
+-        if self.ref_model is not None:
+-            if self.is_deepspeed_enabled:
+-                self.ref_model = prepare_deepspeed(self.ref_model, self.accelerator)
+-            else:
+-                self.ref_model = self.accelerator.prepare_model(self.ref_model, evaluation_mode=True)
+-
+         if args.sync_ref_model:
+@@ -416,6 +715,114 @@
+ 
++    def _get_train_sampler(self, train_dataset=None):
++        if train_dataset is None:
++            train_dataset = self.train_dataset
++        return RepeatRandomSampler(train_dataset, self.num_generations, seed=self.args.seed)
++
++    def _get_eval_sampler(self, eval_dataset):
++        return RepeatRandomSampler(eval_dataset, self.num_generations, seed=self.args.seed)
++
++    def _debug_timing(self, message):
++        if os.environ.get("REPO_DEBUG_TIMING", "0") not in {"1", "true", "True", "yes", "YES"}:
++            return
++        rank = getattr(self.accelerator, "process_index", -1)
++        step = getattr(getattr(self, "state", None), "global_step", -1)
++        print(f"[REPO_DEBUG_TIMING][rank={rank}][step={step}] {message}", flush=True)
++
++    def _ensure_obj_pg(self):
++        if getattr(self, "_obj_pg", "unset") == "unset":
++            self._obj_pg = None
++            if (os.environ.get("REPO_GLOO_OBJECT_COLLECTIVE", "0") == "1"
++                    and torch.distributed.is_available() and torch.distributed.is_initialized()
++                    and self.accelerator.num_processes > 1):
++                try:
++                    self._obj_pg = torch.distributed.new_group(backend="gloo")
++                    self._debug_timing("gloo object-collective group created")
++                except Exception as e:
++                    print(f"[gloo] new_group failed, falling back to NCCL object collective: {e}", flush=True)
++                    self._obj_pg = None
++        return self._obj_pg
++
++    def _obj_gather_list(self, obj):
++        if not isinstance(obj, list):
++            raise TypeError(f"_obj_gather_list expects list, got {type(obj).__name__}")
++        pg = self._ensure_obj_pg()
++        if pg is None:
++            return gather_object(obj)
++        out = [None] * self.accelerator.num_processes
++        torch.distributed.all_gather_object(out, obj, group=pg)
++        flat = []
++        for sub in out:
++            flat.extend(sub)
++        return flat
++
++    def _obj_broadcast(self, obj_list, from_process=0):
++        pg = self._ensure_obj_pg()
++        if pg is None:
++            return broadcast_object_list(obj_list, from_process=from_process)
++        torch.distributed.broadcast_object_list(obj_list, src=from_process, group=pg)
++        return obj_list
++
++    def _tensor_gather_prompt_ids(self, prompt_ids, prompt_mask):
++        import torch.distributed as dist
++
++        ws = self.accelerator.num_processes
++        device = prompt_ids.device
++        B, P = prompt_ids.shape
++        meta = torch.tensor([B, P], device=device)
++        metas = [torch.zeros_like(meta) for _ in range(ws)]
++        dist.all_gather(metas, meta)
++        Bs = [int(m[0]) for m in metas]
++        Ps = [int(m[1]) for m in metas]
++        if len(set(Bs)) != 1:
++            raise RuntimeError(f"_tensor_gather_prompt_ids needs equal batch per rank, got {Bs}")
++        maxP = max(Ps)
++        pad_id = self.processing_class.pad_token_id
++        if P < maxP:
++            padl = maxP - P
++            prompt_ids = torch.cat(
++                [torch.full((B, padl), pad_id, device=device, dtype=prompt_ids.dtype), prompt_ids], dim=1)
++            prompt_mask = torch.cat(
++                [torch.zeros((B, padl), device=device, dtype=prompt_mask.dtype), prompt_mask], dim=1)
++        ids_g = [torch.zeros((B, maxP), device=device, dtype=prompt_ids.dtype) for _ in range(ws)]
++        msk_g = [torch.zeros((B, maxP), device=device, dtype=prompt_mask.dtype) for _ in range(ws)]
++        dist.all_gather(ids_g, prompt_ids.contiguous())
++        dist.all_gather(msk_g, prompt_mask.contiguous())
++        all_ids = []
++        for r in range(ws):
++            for b in range(B):
++                m = msk_g[r][b].bool()
++                all_ids.append(ids_g[r][b][m].tolist())
++        return all_ids
++
++    def _tensor_broadcast_completions(self, completion_ids, device):
++        import torch.distributed as dist
++
++        is_main = self.accelerator.is_main_process
++        pad_id = self.processing_class.pad_token_id
++        if is_main:
++            N = len(completion_ids)
++            maxC = max((len(x) for x in completion_ids), default=1) or 1
++            meta = torch.tensor([N, maxC], device=device)
++        else:
++            meta = torch.zeros(2, dtype=torch.long, device=device)
++        dist.broadcast(meta, src=0)
++        N, maxC = int(meta[0]), int(meta[1])
++        lengths = torch.zeros(N, dtype=torch.long, device=device)
++        ids = torch.full((N, maxC), pad_id, dtype=torch.long, device=device)
++        if is_main:
++            for i, x in enumerate(completion_ids):
++                lengths[i] = len(x)
++                if len(x):
++                    ids[i, : len(x)] = torch.tensor(x, dtype=torch.long, device=device)
++        dist.broadcast(lengths, src=0)
++        dist.broadcast(ids, src=0)
++        return [ids[i, : int(lengths[i])].tolist() for i in range(N)]
++
+     def _move_model_to_vllm(self):
+         # https://github.com/huggingface/trl/issues/2840#issuecomment-2662747485
++        started_at = time.perf_counter()
++        self._debug_timing("move_model_to_vllm:start")
+         for param in self.model.parameters():
+-            param.ds_active_sub_modules.clear()
++            if hasattr(param, "ds_active_sub_modules"):
++                param.ds_active_sub_modules.clear()
+         with unwrap_model_for_generation(
+@@ -423,2 +830,3 @@
+         ) as unwrapped_model:
++            self._debug_timing(f"move_model_to_vllm:unwrapped after {time.perf_counter() - started_at:.2f}s")
+             if is_compiled_module(unwrapped_model):
+@@ -426,4 +834,9 @@
+             if is_peft_model(unwrapped_model):
++                peft_started_at = time.perf_counter()
++                self._debug_timing("move_model_to_vllm:merge_adapter:start")
+                 unwrapped_model.merge_adapter()
++                self._debug_timing(f"move_model_to_vllm:merge_adapter:done after {time.perf_counter() - peft_started_at:.2f}s")
++                state_started_at = time.perf_counter()
+                 state_dict = unwrapped_model.state_dict()
++                self._debug_timing(f"move_model_to_vllm:state_dict:done after {time.perf_counter() - state_started_at:.2f}s keys={len(state_dict)}")
+                 # unwrapped_model.unmerge_adapter()
+@@ -442,6 +855,11 @@
+             else:
++                state_started_at = time.perf_counter()
+                 state_dict = unwrapped_model.state_dict()
++                self._debug_timing(f"move_model_to_vllm:state_dict:done after {time.perf_counter() - state_started_at:.2f}s keys={len(state_dict)}")
+             if self.accelerator.is_main_process:
++                load_started_at = time.perf_counter()
++                self._debug_timing(f"move_model_to_vllm:load_weights:start keys={len(state_dict)}")
+                 llm_model = self.llm.llm_engine.model_executor.driver_worker.model_runner.model
+                 llm_model.load_weights(state_dict.items())
++                self._debug_timing(f"move_model_to_vllm:load_weights:done after {time.perf_counter() - load_started_at:.2f}s")
+             # Unmerge the adapter to restore the model to its original state.
+@@ -449,3 +867,7 @@
+             if is_peft_model(unwrapped_model):
++                unmerge_started_at = time.perf_counter()
++                self._debug_timing("move_model_to_vllm:unmerge_adapter:start")
+                 unwrapped_model.unmerge_adapter()
++                self._debug_timing(f"move_model_to_vllm:unmerge_adapter:done after {time.perf_counter() - unmerge_started_at:.2f}s")
++        self._debug_timing(f"move_model_to_vllm:done total={time.perf_counter() - started_at:.2f}s")
+ 
+@@ -454,4 +876,22 @@
+     def _get_per_token_logps(self, model, input_ids, attention_mask, logits_to_keep):
++        if self.logprob_forward_batch_size > 0 and input_ids.size(0) > self.logprob_forward_batch_size:
++            chunks = []
++            for start in range(0, input_ids.size(0), self.logprob_forward_batch_size):
++                end = start + self.logprob_forward_batch_size
++                chunks.append(
++                    self._get_per_token_logps(
++                        model,
++                        input_ids[start:end],
++                        attention_mask[start:end],
++                        logits_to_keep,
++                    )
++                )
++            return torch.cat(chunks, dim=0)
++
+         # We add 1 to `logits_to_keep` because the last logits of the sequence is later excluded
+         logits = model(input_ids=input_ids, attention_mask=attention_mask, logits_to_keep=logits_to_keep + 1).logits
++        if not torch.isfinite(logits).all():
++            print(f"[repo-nan-diag] non-finite RAW logits from model forward "
++                  f"(shape={tuple(logits.shape)} dtype={logits.dtype}) -> fp32 cast will NOT help",
++                  flush=True)
+         logits = logits[:, :-1, :]  # (B, L-1, V), exclude the last logit: it corresponds to the next token pred
+@@ -462,3 +902,283 @@
+         logits = logits[:, -logits_to_keep:]
++        logits = logits.float()
+         return selective_log_softmax(logits, input_ids)  #  compute logprobs for the input tokens
++
++    def _compute_global_consistency_scores(self, inputs, prompts_text, completions_text, device):
++        if self._get_current_consistency_lambda() == 0.0:
++            return None
++
++        local_payloads = []
++        for example, prompt_text, completion_text in zip(inputs, prompts_text, completions_text):
++            local_payloads.append(
++                {
++                    "trace": completion_text,
++                    "prompt_text": prompt_text,
++                    "mol_input": extract_input_smile_from_example(example, prompt_text),
++                    "mol_output": extract_smile_from_text(completion_text),
++                }
++            )
++
++        all_payloads = gather_object(local_payloads)
++        if self.accelerator.is_main_process:
++            records = []
++            try:
++                extractor_prompts = [
++                    build_extractor_prompt(payload["trace"], output_format=self.consistency_format)
++                    for payload in all_payloads
++                ]
++                extractor_batches = (
++                    [
++                        extractor_prompts[index : index + self.consistency_extractor_batch_size]
++                        for index in range(0, len(extractor_prompts), self.consistency_extractor_batch_size)
++                    ]
++                    if self.consistency_extractor_batch_size > 0
++                    else [extractor_prompts]
++                )
++                extractor_texts = []
++                if self.consistency_extractor_backend == "vllm":
++                    for extractor_batch in extractor_batches:
++                        extractor_outputs = self.consistency_llm.generate(
++                            extractor_batch,
++                            sampling_params=self.consistency_sampling_params,
++                            use_tqdm=False,
++                        )
++                        extractor_texts.extend(output.outputs[0].text for output in extractor_outputs)
++                else:
++                    tokenizer = self.consistency_extractor_tokenizer
++                    model = self.consistency_extractor_transformers_model
++                    do_sample = self.consistency_extractor_temperature > 0.0
++                    generation_kwargs = {
++                        "max_new_tokens": self.consistency_extractor_max_tokens,
++                        "do_sample": do_sample,
++                        "pad_token_id": tokenizer.pad_token_id,
++                        "eos_token_id": tokenizer.eos_token_id,
++                    }
++                    if do_sample:
++                        generation_kwargs["temperature"] = self.consistency_extractor_temperature
++                        generation_kwargs["top_p"] = self.consistency_extractor_top_p
++                    for extractor_batch in extractor_batches:
++                        encoded = tokenizer(
++                            extractor_batch,
++                            return_tensors="pt",
++                            padding=True,
++                            truncation=True,
++                            max_length=max(1, self.args.vllm_max_model_len - self.consistency_extractor_max_tokens),
++                            add_special_tokens=False,
++                        )
++                        encoded = {key: value.to(self.consistency_extractor_resolved_device) for key, value in encoded.items()}
++                        with torch.inference_mode():
++                            generated = model.generate(**encoded, **generation_kwargs)
++                        new_tokens = generated[:, encoded["input_ids"].shape[1] :]
++                        extractor_texts.extend(tokenizer.batch_decode(new_tokens, skip_special_tokens=True))
++            except Exception as exc:
++                warnings.warn(f"RePO-Consistency extraction failed; using zero scores for this batch: {exc}")
++                scores = [0.0] * len(all_payloads)
++                for idx, payload in enumerate(all_payloads):
++                    records.append(
++                        self._build_consistency_telemetry_record(
++                            idx=idx,
++                            payload=payload,
++                            extractor_output="",
++                            score=0.0,
++                            exception_layer="extractor",
++                            exception_msg=str(exc),
++                            extractor_call_succeeded=False,
++                        )
++                    )
++            else:
++                scores = []
++                for idx, (payload, extractor_text) in enumerate(zip(all_payloads, extractor_texts)):
++                    score, record = self._score_consistency_payload(idx, payload, extractor_text)
++                    scores.append(score)
++                    records.append(record)
++
++            self._attach_group_consistency_stats(records, scores)
++            self._write_consistency_telemetry(records)
++            self._last_consistency_stats = self._summarize_consistency_records(records, scores)
++        else:
++            scores = [None] * len(all_payloads)
++            self._last_consistency_stats = {}
++
++        if self.accelerator.is_main_process:
++            scores_tensor = torch.tensor(scores, dtype=torch.float32, device=device)
++        else:
++            scores_tensor = torch.zeros(len(all_payloads), dtype=torch.float32, device=device)
++
++        if torch.distributed.is_available() and torch.distributed.is_initialized():
++            torch.distributed.broadcast(scores_tensor, src=0)
++
++        if not self.accelerator.is_main_process:
++            self._last_consistency_stats = {}
++        return scores_tensor
++
++    def _get_current_consistency_lambda(self):
++        if self.consistency_lambda == 0.0:
++            return 0.0
++        current_step = int(getattr(self.state, "global_step", 0))
++        if current_step < self.consistency_start_step:
++            return 0.0
++        if self.consistency_warmup_steps <= 0:
++            return self.consistency_lambda
++        progress = (current_step - self.consistency_start_step + 1) / float(self.consistency_warmup_steps)
++        progress = max(0.0, min(1.0, progress))
++        return self.consistency_lambda * progress
++
++    def _build_consistency_telemetry_record(
++        self,
++        idx,
++        payload,
++        extractor_output,
++        score,
++        exception_layer=None,
++        exception_msg="",
++        extractor_call_succeeded=True,
++    ):
++        return {
++            "global_step": int(getattr(self.state, "global_step", 0)),
++            "batch_index": int(idx),
++            "group_index": int(idx // max(1, self.num_generations)),
++            "prompt_text": payload.get("prompt_text") or "",
++            "trace": payload.get("trace") or "",
++            "mol_input_smiles_raw": payload.get("mol_input") or "",
++            "mol_output_smiles_raw": payload.get("mol_output") or "",
++            "extractor_raw_output": extractor_output or "",
++            "extractor_call_succeeded": bool(extractor_call_succeeded),
++            "exception_layer": exception_layer,
++            "exception_msg": exception_msg,
++            "r_consistency": float(score),
++        }
++
++    def _score_consistency_payload(self, idx, payload, extractor_text):
++        record = self._build_consistency_telemetry_record(
++            idx=idx,
++            payload=payload,
++            extractor_output=extractor_text,
++            score=0.0,
++        )
++        try:
++            items = parse_extractor_output(extractor_text, output_format=self.consistency_format)
++        except Exception as exc:
++            record.update({"exception_layer": "parser", "exception_msg": str(exc)})
++            return 0.0, record
++
++        claims = items.get("claims", [])
++        edits = items.get("edits", [])
++        matched_claim_ops = sum(1 for claim in claims if claim_to_operation(claim) is not None)
++        matched_edit_ops = sum(1 for edit in edits if edit_to_operation(edit) is not None)
++        record.update(
++            {
++                "num_claims": len(claims),
++                "num_edits": len(edits),
++                "parsed_nonempty": bool(claims or edits),
++                "matched_claim_ops": matched_claim_ops,
++                "matched_edit_ops": matched_edit_ops,
++                "matched_ops": matched_claim_ops + matched_edit_ops,
++            }
++        )
++
++        mol_input = None
++        mol_output = None
++        try:
++            mol_input = mol_from_smiles(payload.get("mol_input"))
++            mol_output = mol_from_smiles(payload.get("mol_output")) if payload.get("mol_output") else None
++        except Exception as exc:
++            record.update({"exception_layer": "mol_parse", "exception_msg": str(exc)})
++            return 0.0, record
++
++        record.update(
++            {
++                "mol_input_parsed": mol_input is not None,
++                "mol_output_parsed": mol_output is not None,
++            }
++        )
++        if mol_input is None:
++            record.update({"exception_layer": "mol_parse", "exception_msg": "mol_input failed RDKit parsing"})
++            return 0.0, record
++
++        try:
++            result = compute_consistency_from_items(items, payload.get("mol_input") or "", payload.get("mol_output"))
++        except Exception as exc:
++            record.update({"exception_layer": "verifier", "exception_msg": str(exc)})
++            return 0.0, record
++
++        layer1_results = list(result.get("layer1_results", []))
++        layer3_results = list(result.get("layer3_results", []))
++        score = float(result.get("r_consistency", 0.0))
++        record.update(
++            {
++                "layer1_results": layer1_results,
++                "layer3_results": layer3_results,
++                "layer1_verified": sum(1 for value in layer1_results if value == "verified"),
++                "layer1_refuted": sum(1 for value in layer1_results if value == "refuted"),
++                "layer1_unverifiable": sum(1 for value in layer1_results if value == "unverifiable"),
++                "layer3_verified": sum(1 for value in layer3_results if value == "verified"),
++                "layer3_refuted": sum(1 for value in layer3_results if value == "refuted"),
++                "layer3_unverifiable": sum(1 for value in layer3_results if value == "unverifiable"),
++                "r_consistency": score,
++            }
++        )
++        return score, record
++
++    def _attach_group_consistency_stats(self, records, scores):
++        if not records:
++            return
++        group_size = max(1, self.num_generations)
++        for start in range(0, len(scores), group_size):
++            group_scores = [float(value) for value in scores[start : start + group_size]]
++            if not group_scores:
++                continue
++            mean = sum(group_scores) / len(group_scores)
++            var = sum((value - mean) ** 2 for value in group_scores) / len(group_scores)
++            std = var ** 0.5
++            for record in records[start : start + group_size]:
++                record["group_r_consistency_mean"] = mean
++                record["group_r_consistency_std"] = std
++
++    def _summarize_consistency_records(self, records, scores):
++        if not records:
++            return {}
++        total = float(len(records))
++        item_total = sum(record.get("num_claims", 0) + record.get("num_edits", 0) for record in records)
++        matched_total = sum(record.get("matched_ops", 0) for record in records)
++        group_stds = [
++            float(record.get("group_r_consistency_std", 0.0))
++            for idx, record in enumerate(records)
++            if idx % max(1, self.num_generations) == 0
++        ]
++        summary = {
++            "extractor_call_succeeded_rate": sum(1 for r in records if r.get("extractor_call_succeeded")) / total,
++            "extractor_nonempty_rate": sum(1 for r in records if (r.get("extractor_raw_output") or "").strip()) / total,
++            "parse_nonempty_rate": sum(1 for r in records if r.get("parsed_nonempty")) / total,
++            "mol_input_valid_rate": sum(1 for r in records if r.get("mol_input_parsed")) / total,
++            "mol_output_valid_rate": sum(1 for r in records if r.get("mol_output_parsed")) / total,
++            "op_match_rate": matched_total / item_total if item_total else 0.0,
++            "nonzero_rate": sum(1 for value in scores if float(value) != 0.0) / total,
++            "group_r_consistency_std_mean": sum(group_stds) / len(group_stds) if group_stds else 0.0,
++            "layer1_verified": sum(record.get("layer1_verified", 0) for record in records),
++            "layer1_refuted": sum(record.get("layer1_refuted", 0) for record in records),
++            "layer1_unverifiable": sum(record.get("layer1_unverifiable", 0) for record in records),
++            "layer3_verified": sum(record.get("layer3_verified", 0) for record in records),
++            "layer3_refuted": sum(record.get("layer3_refuted", 0) for record in records),
++            "layer3_unverifiable": sum(record.get("layer3_unverifiable", 0) for record in records),
++        }
++        for record in records:
++            layer = record.get("exception_layer")
++            if layer:
++                summary[f"exception/{layer}"] = summary.get(f"exception/{layer}", 0.0) + 1.0
++        return summary
++
++    def _write_consistency_telemetry(self, records):
++        if not self.consistency_telemetry_path or self.consistency_telemetry_limit <= 0 or not records:
++            return
++        remaining = self.consistency_telemetry_limit - self._consistency_telemetry_written
++        if remaining <= 0:
++            return
++        rows = records[:remaining]
++        telemetry_dir = os.path.dirname(self.consistency_telemetry_path)
++        if telemetry_dir:
++            os.makedirs(telemetry_dir, exist_ok=True)
++        with open(self.consistency_telemetry_path, "a", encoding="utf-8") as handle:
++            for row in rows:
++                handle.write(json.dumps(row, ensure_ascii=False) + "\n")
++        self._consistency_telemetry_written += len(rows)
+ 
+@@ -483,9 +1203,26 @@
+             if self.state.global_step != self._last_loaded_step:
++                self._debug_timing("_prepare_inputs:before move_model_to_vllm")
+                 self._move_model_to_vllm() 
++                self._debug_timing("_prepare_inputs:after move_model_to_vllm")
+                 self._last_loaded_step = self.state.global_step
+ 
+-            # Generate completions using vLLM: gather all prompts and use them in a single call in the main process
+-            all_prompts_text = gather_object(prompts_text)
++            use_tensor = (os.environ.get("REPO_TENSOR_COLLECTIVE", "0") == "1"
++                          and self.accelerator.num_processes > 1)
++            gather_started_at = time.perf_counter()
++            self._debug_timing(f"_prepare_inputs:gather_prompts:start local_prompts={len(prompts_text)} tensor={use_tensor}")
++            if use_tensor:
++                all_prompt_ids = self._tensor_gather_prompt_ids(prompt_ids.to(device), prompt_mask.to(device))
++                all_prompts_text = all_prompt_ids
++            else:
++                all_prompts_text = self._obj_gather_list(prompts_text)
++            self._debug_timing(f"_prepare_inputs:gather_prompts:done total_prompts={len(all_prompts_text)} elapsed={time.perf_counter() - gather_started_at:.2f}s")
+             if self.accelerator.is_main_process:
+-                outputs = self.llm.generate(all_prompts_text, sampling_params=self.sampling_params, use_tqdm=False)
++                generate_started_at = time.perf_counter()
++                self._debug_timing(f"_prepare_inputs:vllm_generate:start prompts={len(all_prompts_text)}")
++                if use_tensor:
++                    vllm_inputs = [{"prompt_token_ids": ids} for ids in all_prompt_ids]
++                    outputs = self.llm.generate(vllm_inputs, sampling_params=self.sampling_params, use_tqdm=False)
++                else:
++                    outputs = self.llm.generate(all_prompts_text, sampling_params=self.sampling_params, use_tqdm=False)
++                self._debug_timing(f"_prepare_inputs:vllm_generate:done elapsed={time.perf_counter() - generate_started_at:.2f}s")
+                 completion_ids = [out.token_ids for completions in outputs for out in completions.outputs]
+@@ -505,3 +1242,9 @@
+             # corresponding slice.
+-            completion_ids = broadcast_object_list(completion_ids, from_process=0)
++            broadcast_started_at = time.perf_counter()
++            self._debug_timing(f"_prepare_inputs:broadcast_completions:start items={len(completion_ids)}")
++            if use_tensor:
++                completion_ids = self._tensor_broadcast_completions(completion_ids, device)
++            else:
++                completion_ids = self._obj_broadcast(completion_ids, from_process=0)
++            self._debug_timing(f"_prepare_inputs:broadcast_completions:done elapsed={time.perf_counter() - broadcast_started_at:.2f}s")
+             process_slice = slice(
+@@ -547,4 +1290,3 @@
+ 
+-        # Concatenate prompt_mask with completion_mask for logit computation
+-        attention_mask = torch.cat([prompt_mask, completion_mask], dim=1)  # (B, P+C)
++        attention_mask = torch.cat([prompt_mask, torch.ones_like(completion_mask)], dim=1)
+ 
+@@ -553,3 +1295,5 @@
+         with torch.inference_mode():
+-            if self.ref_model is not None:
++            if self.repo_disable_rl_term:
++                ref_per_token_logps = torch.zeros_like(completion_ids, dtype=torch.float32, device=device)
++            elif self.ref_model is not None:
+                 print('is not peft')
+@@ -558,3 +1302,5 @@
+                 )
+-            else:
++            elif self.beta == 0.0:
++                ref_per_token_logps = torch.zeros_like(completion_ids, dtype=torch.float32, device=device)
++            elif is_peft_model(self.accelerator.unwrap_model(self.model)):
+                 print('is peft')
+@@ -564,2 +1310,4 @@
+                     )
++            else:
++                raise ValueError("Reference model is missing while beta > 0 and the model is not PEFT.")
+ 
+@@ -639,2 +1387,23 @@
+ 
++        current_consistency_lambda = self._get_current_consistency_lambda()
++        if current_consistency_lambda != 0.0:
++            consistency_scores = self._compute_global_consistency_scores(
++                inputs=inputs,
++                prompts_text=prompts_text,
++                completions_text=completions_text,
++                device=device,
++            )
++            grouped_consistency = consistency_scores.view(-1, self.num_generations)
++            consistency_mean = grouped_consistency.mean(dim=1).repeat_interleave(self.num_generations, dim=0)
++            consistency_std = grouped_consistency.std(dim=1).repeat_interleave(self.num_generations, dim=0)
++            consistency_z = (consistency_scores - consistency_mean) / (consistency_std + 1e-4)
++            advantages = advantages * (1.0 + current_consistency_lambda * consistency_z)
++
++            self._metrics["consistency/r_consistency"].append(consistency_scores.mean().item())
++            self._metrics["consistency/r_consistency_std"].append(consistency_scores.std().item())
++            self._metrics["consistency/z_mean"].append(consistency_z.mean().item())
++            self._metrics["consistency/z_std"].append(consistency_z.std().item())
++            self._metrics["consistency/lambda"].append(current_consistency_lambda)
++            for key, value in self._last_consistency_stats.items():
++                self._metrics[f"consistency/{key}"].append(float(value))
+ 
+@@ -652,3 +1421,6 @@
+         completions_text = self.processing_class.batch_decode(completion_ids, skip_special_tokens=True)
+-        solutions_text = [replace_smile(text, x["solution"]) for (text, x) in zip(completions_text, inputs)]
++        if self.variant == "molxml":
++            solutions_text = [replace_molxml_answer(text, x["solution"]) for (text, x) in zip(completions_text, inputs)]
++        else:
++            solutions_text = [replace_smile(text, x["solution"]) for (text, x) in zip(completions_text, inputs)]
+ 
+@@ -735,7 +1507,8 @@
+ 
+-            # For logging
++            _ut = (os.environ.get("REPO_TENSOR_COLLECTIVE", "0") == "1"
++                   and self.accelerator.num_processes > 1)
+             table = {
+                 "step": [str(self.state.global_step)] * len(rewards),
+-                "prompt": gather_object(prompts_text),
+-                "completion": gather_object(completions_text),
++                "prompt": prompts_text if _ut else self._obj_gather_list(prompts_text),
++                "completion": completions_text if _ut else self._obj_gather_list(completions_text),
+                 "reward": rewards.tolist(),
+@@ -766,6 +1539,11 @@
+         input_ids = torch.cat([prompt_ids, completion_ids], dim=1)
+-        attention_mask = torch.cat([prompt_mask, completion_mask], dim=1)
++        attention_mask = torch.cat([prompt_mask, torch.ones_like(completion_mask)], dim=1)
+         logits_to_keep = completion_ids.size(1)  # we only need to compute the logits for the completion tokens
+ 
+-        per_token_logps = self._get_per_token_logps(model, input_ids, attention_mask, logits_to_keep)
++        if self.repo_disable_rl_term:
++            per_token_logps = torch.zeros(
++                completion_ids.shape, dtype=torch.float32, device=completion_ids.device
++            )
++        else:
++            per_token_logps = self._get_per_token_logps(model, input_ids, attention_mask, logits_to_keep)
+ 
+@@ -775,3 +1553,3 @@
+         input_ids = torch.cat([prompt_ids, solution_ids], dim=1)
+-        attention_mask = torch.cat([prompt_mask, solution_mask], dim=1)
++        attention_mask = torch.cat([prompt_mask, torch.ones_like(solution_mask)], dim=1)
+         logits_to_keep = solution_ids.size(1)  # we only need to compute the logits for the completion tokens
+@@ -782,3 +1560,6 @@
+         ref_per_token_logps = inputs["ref_per_token_logps"]
+-        per_token_kl = torch.exp(ref_per_token_logps - per_token_logps) - (ref_per_token_logps - per_token_logps) - 1
++        if self.beta == 0.0 or self.repo_disable_rl_term:
++            per_token_kl = torch.zeros_like(per_token_logps)
++        else:
++            per_token_kl = torch.exp(ref_per_token_logps - per_token_logps) - (ref_per_token_logps - per_token_logps) - 1
+ 
+@@ -787,4 +1568,7 @@
+         # advantages = advantages + (1 / (s_loss + 1))
+-        per_token_loss = torch.exp(per_token_logps - per_token_logps.detach()) * advantages.unsqueeze(1)
+-        per_token_loss = -(per_token_loss - self.beta * per_token_kl)
++        if self.repo_disable_rl_term:
++            per_token_loss = torch.zeros_like(per_token_logps)
++        else:
++            per_token_loss = torch.exp(per_token_logps - per_token_logps.detach()) * advantages.unsqueeze(1)
++            per_token_loss = -(per_token_loss - self.beta * per_token_kl)
+         loss = (per_token_loss * completion_mask).sum() / completion_mask.sum()
+@@ -802,2 +1586,8 @@
+         loss = loss + s_loss
++        if not torch.isfinite(loss):
++            raise RuntimeError(
++                "Non-finite training loss detected. Aborting instead of continuing a corrupted run. "
++                f"loss={loss.detach().item()}, s_loss={s_loss.detach().item()}, "
++                f"mean_kl={mean_kl.detach().item()}"
++            )
+ 

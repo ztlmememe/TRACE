@@ -1,0 +1,230 @@
+--- a/src/x_r1/rewards_mumo.py
++++ b/src/x_r1/rewards_mumo.py
+@@ -10,10 +10,22 @@
+ from openai import OpenAI
+-from rdkit import Chem, DataStructs
++from rdkit import Chem, DataStructs, RDLogger
+ from rdkit.Chem.rdFingerprintGenerator import GetMorganGenerator
+ 
+-# Initialize OpenAI client
+-client = OpenAI(
+-    api_key="",
+-    base_url=""
+-)
++RDLogger.DisableLog("rdApp.*")
++
++_openai_client = None
++
++
++def get_openai_client():
++    global _openai_client
++    if _openai_client is None:
++        api_key = os.environ.get("OPENAI_API_KEY") or os.environ.get("OPENAI_ADMIN_KEY")
++        if not api_key:
++            raise RuntimeError("OPENAI_API_KEY is not set")
++        kwargs = {"api_key": api_key}
++        base_url = os.environ.get("OPENAI_BASE_URL")
++        if base_url:
++            kwargs["base_url"] = base_url
++        _openai_client = OpenAI(**kwargs)
++    return _openai_client
+ 
+@@ -91,2 +103,3 @@
+     try:
++        client = get_openai_client()
+         response = client.chat.completions.create(
+@@ -848,5 +861,2 @@
+     
+-    # Normalize property name to lowercase for case-insensitive matching
+-    property_name_lower = property_name.lower()
+-    
+     def extract_smile(text):
+@@ -977,2 +987,14 @@
+         return "increase"  # Default to increase
++
++    def infer_property_from_prompt(prompt):
++        lower_prompt = prompt.lower()
++        if "qed" in lower_prompt or "drug-like" in lower_prompt:
++            return "QED"
++        if "mr" in lower_prompt or "molar refractivity" in lower_prompt:
++            return "MR"
++        if "tpsa" in lower_prompt or "polar surface area" in lower_prompt:
++            return "TPSA"
++        if "logp" in lower_prompt or "log p" in lower_prompt or "partition coefficient" in lower_prompt:
++            return "logP"
++        return None
+     
+@@ -1012,4 +1034,5 @@
+         local_target_direction = target_direction
+-        
+-        if (local_reference_smiles is None or local_target_direction is None) and prompts is not None:
++        local_property_name = property_name
++        
++        if (local_reference_smiles is None or local_target_direction is None or local_property_name is None) and prompts is not None:
+             # Get the first prompt content
+@@ -1030,2 +1053,10 @@
+                 local_target_direction = infer_direction_from_prompt(prompt_text)
++
++            if local_property_name is None:
++                local_property_name = infer_property_from_prompt(prompt_text)
++
++        if local_property_name is None:
++            local_property_name = "logP"
++
++        property_name_lower = local_property_name.lower()
+         
+@@ -1047,3 +1078,3 @@
+         else:
+-            raise ValueError(f"Unsupported property: {property_name}. Supported properties are: logP, QED, MR, TPSA")
++            raise ValueError(f"Unsupported property: {local_property_name}. Supported properties are: logP, QED, MR, TPSA")
+         
+@@ -1109,3 +1140,3 @@
+             print(f'Similarity: {similarity}')
+-            print(f'Property: {property_name}')
++            print(f'Property: {local_property_name}')
+             print(f'Reference value: {ref_property_value}')
+@@ -1118,3 +1149,4 @@
+     
+-    return smile_optimization_reward
++    from prompt_groups import per_prompt
++    return per_prompt(smile_optimization_reward)
+ 
+@@ -1125,3 +1157,20 @@
+     min_similarity: float = 0.5,
+-    extract_pattern: str = r"<answer>(.*?)</answer>"
++    extract_pattern: str = r"<answer>(.*?)</answer>",
++    aligned: bool = False,
++    similarity_weight: float = 0.3,
++    property_weight: float = 0.7,
++    multiplicative: bool = False,
++    partial_credit: float = 0.3,
++    invalid_penalty: float = 0.0,
++    lexicographic: bool = False,
++    success_constant: bool = False,
++    sim_hinge: bool = False,
++    sim_floor: float = 0.50,
++    sim_lo: float = 0.35,
++    sim_pen_a1: float = 0.8,
++    sim_pen_a2: float = 1.5,
++    success_reward_floor: float = 0.45,
++    sim_mult: bool = False,
++    sim_mult_base: float = 0.4,
++    sim_mult_span: float = 0.6,
+ ):
+@@ -1240,4 +1289,10 @@
+         # Define the base URLs of your running FastAPI servers
+-        ADMET_API_URL = "http://127.0.0.1:10086"  # ADMET Model API running on port 10086
+-        DRD2_API_URL = "http://127.0.0.1:10087"   # DRD2 Model API running on port 10087
++        ADMET_API_URL = os.environ.get(
++            "ADMET_API_URL",
++            f"http://127.0.0.1:{os.environ.get('ADMET_PORT', '10086')}",
++        )
++        DRD2_API_URL = os.environ.get(
++            "DRD2_API_URL",
++            f"http://127.0.0.1:{os.environ.get('DRD2_PORT', '10087')}",
++        )
+ 
+@@ -1245,3 +1300,3 @@
+             # Get ADMET results (just use POST for combined results)
+-            admet_response = requests.post(f"{ADMET_API_URL}/predict/", json={"smiles": smiles})
++            admet_response = requests.post(f"{ADMET_API_URL}/predict/", json={"smiles": smiles}, timeout=60)
+             admet_response.raise_for_status()
+@@ -1251,3 +1306,3 @@
+                 # Get DRD2 results (just use POST for combined results)
+-                drd2_response = requests.post(f"{DRD2_API_URL}/predict/", json={"smiles": smiles})
++                drd2_response = requests.post(f"{DRD2_API_URL}/predict/", json={"smiles": smiles}, timeout=60)
+                 drd2_response.raise_for_status()
+@@ -1257,4 +1312,3 @@
+         except requests.exceptions.RequestException as e:
+-            print(f"Error getting combined results: {e}")
+-            return {"mutagenicity": 0,"bbbp": 0,"qed": 0,"plogp": 0,"drd2": 0}
++            raise RuntimeError("MUMO scoring service unavailable") from e
+ 
+@@ -1329,8 +1383,8 @@
+             if mol is None:
+-                rewards.append(0.0)
++                rewards.append(-invalid_penalty)
+                 print('-'*100)
+                 print(f'SMILE: {smile_str}')
+-                print(f'Invalid molecule')
+-                continue
+-            
++                print(f'Invalid molecule (reward={-invalid_penalty})')
++                continue
++
+             # Compute molecular similarity
+@@ -1338,3 +1392,3 @@
+             similarity = DataStructs.TanimotoSimilarity(fp, ref_fp)
+-            
++
+             # If similarity is below threshold, assign zero reward
+@@ -1348,3 +1402,3 @@
+                 continue
+-            
++
+             # Compute property value
+@@ -1359,6 +1413,55 @@
+             improvement_score = calculate_property_improvement(response_property_values, ref_property_values, task_required_properties)
+-            
+-            # Compute total reward as weighted sum of similarity and improvement
+-            reward = 0.5 * similarity + 0.5 * improvement_score
+-            
++
++            if aligned:
++                _SCALE = {"bbbp": 0.3, "drd2": 0.5, "qed": 0.089, "plogp": 2.0, "mr": 9.20}
++                _ds = []
++                for _p in task_required_properties:
++                    _sc = _SCALE.get(_p, 1.0) or 1.0
++                    _d = (response_property_values[_p] - ref_property_values[_p]) / _sc
++                    _ds.append(max(-1.0, min(1.0, _d)))
++                improvement_min = min(_ds) if _ds else 0.0
++                try:
++                    _gen_canon = Chem.MolToSmiles(mol)
++                    _ref_canon = Chem.MolToSmiles(ref_mol)
++                except Exception:
++                    _gen_canon = _ref_canon = None
++                _is_noop = _gen_canon is not None and _gen_canon == _ref_canon
++                if multiplicative:
++                    _frac = improvement_score
++                    if lexicographic:
++                        _n = len(task_required_properties)
++                        _improved = int(round(_frac * _n))
++                        if _improved >= _n:
++                            if sim_hinge:
++                                _s = similarity
++                                if _s >= sim_floor:
++                                    _shape = 0.0
++                                elif _s >= sim_lo:
++                                    _shape = sim_pen_a1 * (sim_floor - _s)
++                                else:
++                                    _shape = sim_pen_a1 * (sim_floor - sim_lo) + sim_pen_a2 * (sim_lo - _s)
++                                reward = max(success_reward_floor, 1.0 - _shape)
++                            elif sim_mult:
++                                reward = sim_mult_base + sim_mult_span * similarity
++                            elif success_constant:
++                                reward = 1.0
++                            else:
++                                reward = 1.0 + similarity
++                        elif 1 <= _improved <= _n - 1:
++                            reward = partial_credit * _frac
++                        else:
++                            reward = 0.0
++                    elif _is_noop and abs(improvement_min) < 1e-3:
++                        reward = 0.0
++                    elif _frac >= 1.0 - 1e-9:
++                        reward = similarity
++                    else:
++                        reward = partial_credit * similarity * _frac
++                elif _is_noop and abs(improvement_min) < 1e-3:
++                    reward = 0.0
++                else:
++                    reward = similarity_weight * similarity + property_weight * improvement_min
++            else:
++                reward = 0.5 * similarity + 0.5 * improvement_score
++
+             rewards.append(reward)
+@@ -1379,2 +1482,3 @@
+     
+-    return smile_multi_properties_optimization_reward
++    from prompt_groups import per_prompt
++    return per_prompt(smile_multi_properties_optimization_reward)

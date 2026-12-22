@@ -1,0 +1,494 @@
+--- a/generate_predictions.py
++++ b/generate_predictions.py
+@@ -11,26 +11,178 @@
+ import pandas as pd
++from rdkit import Chem, RDLogger
+ from tqdm import tqdm
+ from vllm import LLM, SamplingParams
+-
+-
+-def extract_smiles(text):
+-    """Extract a SMILES string from model output text."""
+-    # Try extracting from <answer> tags first.
+-    answer_pattern = r'<answer>(.*?)</answer>'
+-    answer_match = re.search(answer_pattern, text, re.DOTALL)
+-    
++try:
++    from vllm.lora.request import LoRARequest
++except Exception:
++    LoRARequest = None
++
++RDLogger.DisableLog("rdApp.*")
++
++
++SYSTEM_PROMPT = (
++    "A conversation between User and Assistant. The user asks a question, and the Assistant solves it. The assistant "
++    "first thinks about the reasoning process in the mind and then provides the user with the answer. The reasoning "
++    "process and answer are enclosed within <think> </think> and <answer> </answer> tags, respectively, i.e., "
++    "<think> reasoning process here </think><answer> answer here </answer>"
++)
++
++
++def _load_cot_v2_prompts():
++    import sys as _sys
++    import importlib
++    src_xr1 = os.path.join(os.path.dirname(os.path.abspath(__file__)), "src", "x_r1")
++    if src_xr1 not in _sys.path:
++        _sys.path.insert(0, src_xr1)
++    return importlib.import_module("cot_v2_prompts")
++
++
++_FEWSHOT_CACHE: dict = {}
++_SUBTASK_TO_DEMO_KEY = {
++    "logp": "logp", "mr": "mr", "qed": "qed",
++    "addcomponent": "add_component",
++    "delcomponent": "del_component",
++    "subcomponent": "sub_component",
++}
++
++
++def canonical_smiles(smiles):
++    if not isinstance(smiles, str) or not smiles.strip():
++        return ""
++    try:
++        mol = Chem.MolFromSmiles(smiles.strip(), sanitize=True)
++    except Exception:
++        mol = None
++    if mol is None:
++        return ""
++    return Chem.MolToSmiles(mol, canonical=True)
++
++
++def extract_smiles_with_source(text, input_smiles=None):
++    if text is None:
++        return "", "empty"
++
++    def valid_candidate(candidate):
++        candidate = candidate.strip().strip("`'\" ,;:")
++        if len(candidate) < 2:
++            return ""
++        if not re.search(r"[A-Za-z]", candidate):
++            return ""
++        candidates = [candidate]
++        if candidate.endswith("."):
++            candidates.append(candidate.rstrip("."))
++        for item in candidates:
++            try:
++                mol = Chem.MolFromSmiles(item)
++            except Exception:
++                mol = None
++            if mol is not None:
++                return item
++        return ""
++
++    input_canonical = canonical_smiles(input_smiles)
++    input_candidate = ""
++    answer_match = re.search(r"<answer>(.*?)</answer>", text, re.DOTALL | re.IGNORECASE)
++    smiles_pattern = r"([A-Za-z0-9@\+\-\[\]\(\)\\/%=#$\.]+)"
++    common_words = {
++        "QED", "LogP", "MR", "SMILES", "Molecule", "Quantitative", "Descriptor",
++        "The", "This", "Please", "Modify", "Answer", "Assistant", "User",
++    }
++
++    def valid_candidates(search_space):
++        candidates = []
++        for match in re.findall(smiles_pattern, search_space):
++            if match in common_words:
++                continue
++            candidate = valid_candidate(match)
++            if candidate:
++                candidates.append(candidate)
++        return candidates
++
+     if answer_match:
+-        return answer_match.group(1).strip()
+-    
+-    # If no <answer> tags are found, fall back to a broad SMILES-like pattern.
+-    smiles_pattern = r'([A-Za-z0-9@\+\-\[\]\(\)\\\/%=#$\.]+)'
+-    smiles_matches = re.findall(smiles_pattern, text)
+-    
+-    if smiles_matches:
+-        # Return the longest candidate string.
+-        return max(smiles_matches, key=len)
+-    
+-    return ""
+-
+-def generate_predictions(model_path, benchmark, task, subtask, output_dir, device="cuda", gpu_memory_utilization=0.8, lang="en"):
++        answer_candidates = valid_candidates(answer_match.group(1))
++        if answer_candidates:
++            return answer_candidates[-1], "answer_block"
++        if os.environ.get("STRICT_ANSWER_BLOCK", "0") == "1":
++            return "", "invalid_answer_block"
++
++    fallback_candidates = valid_candidates(text)
++    for candidate in reversed(fallback_candidates):
++        candidate_canonical = canonical_smiles(candidate)
++        if input_canonical and candidate_canonical == input_canonical:
++            input_candidate = candidate
++            continue
++        return candidate, "fallback_text"
++
++    if input_candidate:
++        return input_candidate, "fallback_input"
++
++    return "", "empty"
++
++
++def extract_smiles(text, input_smiles=None):
++    return extract_smiles_with_source(text, input_smiles)[0]
++
++def format_model_prompt(tokenizer, user_prompt, use_chat_template=True):
++    if not use_chat_template:
++        return user_prompt
++
++    messages = [
++        {"role": "system", "content": SYSTEM_PROMPT},
++        {"role": "user", "content": user_prompt},
++    ]
++    if hasattr(tokenizer, "apply_chat_template") and tokenizer.chat_template is not None:
++        return tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
++    return f"{SYSTEM_PROMPT}\n\nUser: {user_prompt}\nAssistant:"
++
++
++def format_sft_prompt(tokenizer, system, user, use_chat_template=True):
++    has_sys = bool(system and str(system).strip())
++    if not use_chat_template:
++        return f"{system}\n\nUser: {user}\nAssistant:" if has_sys else f"User: {user}\nAssistant:"
++    messages = ([{"role": "system", "content": system}] if has_sys else []) + [
++        {"role": "user", "content": user}
++    ]
++    if hasattr(tokenizer, "apply_chat_template") and tokenizer.chat_template is not None:
++        return tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
++    return f"{system}\n\nUser: {user}\nAssistant:" if has_sys else f"User: {user}\nAssistant:"
++
++
++def resolve_vllm_model_and_lora(model_path):
++    adapter_config_path = os.path.join(model_path, "adapter_config.json")
++    if not os.path.isfile(adapter_config_path):
++        return model_path, None, {}
++    if LoRARequest is None:
++        raise ImportError("vLLM LoRA support is unavailable; cannot load adapter-only checkpoint.")
++
++    with open(adapter_config_path, "r", encoding="utf-8") as f:
++        adapter_config = json.load(f)
++    base_model = adapter_config.get("base_model_name_or_path")
++    if not base_model:
++        raise ValueError(f"adapter_config.json has no base_model_name_or_path: {adapter_config_path}")
++
++    rank = int(adapter_config.get("r") or 16)
++    lora_kwargs = {
++        "enable_lora": True,
++        "max_lora_rank": max(16, rank),
++    }
++    return base_model, LoRARequest("adapter", 1, model_path), lora_kwargs
++
++
++def generate_predictions(
++    model_path,
++    benchmark,
++    task,
++    subtask,
++    output_dir,
++    device="cuda",
++    gpu_memory_utilization=0.8,
++    lang="en",
++    temperature=0.75,
++    top_p=0.85,
++    max_tokens=1024,
++    max_model_len=4096,
++    use_chat_template=True,
++    seed=None,
++):
+     """Generate predictions using the model."""
+@@ -59,12 +211,34 @@
+         print(f"Test data loaded successfully, total {len(test_data)} records")
+-        
+-        # Load model with vLLM.
+-        print(f"Loading model with vLLM: {model_path}")
++        _sample_n = int(os.environ.get("EVAL_SAMPLE_N", "0") or "0")
++        if _sample_n > 0 and len(test_data) > _sample_n:
++            _seed = int(os.environ.get("EVAL_SAMPLE_SEED", "42"))
++            test_data = test_data.sample(n=_sample_n, random_state=_seed).sort_index()
++            _orig_ids = test_data.index.tolist()
++            test_data = test_data.reset_index(drop=True)
++            test_data["orig_row_id"] = _orig_ids
++            try:
++                _sd = os.path.join(str(output_dir).rstrip("/"), benchmark, task)
++                os.makedirs(_sd, exist_ok=True)
++                with open(os.path.join(_sd, f"{subtask}_sampleids.json"), "w") as _fh:
++                    json.dump({"seed": _seed, "n": _sample_n, "orig_row_ids": _orig_ids}, _fh)
++            except Exception as _e:
++                print(f"[EVAL_SAMPLE_N] sidecar write skipped: {_e}")
++            print(f"[EVAL_SAMPLE_N] random sample {len(test_data)} rows seed={_seed} "
++                  f"(orig ids {_orig_ids[:3]}..{_orig_ids[-1]})")
++        
++        vllm_model_path, lora_request, lora_kwargs = resolve_vllm_model_and_lora(model_path)
++        if lora_request is not None:
++            print(f"Detected LoRA adapter: {model_path}")
++            print(f"Loading base model with vLLM: {vllm_model_path}")
++        else:
++            print(f"Loading model with vLLM: {model_path}")
+         try:
+             llm = LLM(
+-                model=model_path,
++                model=vllm_model_path,
+                 dtype="bfloat16",
+                 gpu_memory_utilization=gpu_memory_utilization,
++                max_model_len=max_model_len,
+                 tensor_parallel_size=1,  # single GPU; adjust if needed
+-                trust_remote_code=True
++                trust_remote_code=True,
++                **lora_kwargs,
+             )
+@@ -77,7 +251,9 @@
+                 llm = LLM(
+-                    model=model_path,
++                    model=vllm_model_path,
+                     dtype="float16",
+                     gpu_memory_utilization=gpu_memory_utilization,
++                    max_model_len=max_model_len,
+                     tensor_parallel_size=1,
+-                    trust_remote_code=True
++                    trust_remote_code=True,
++                    **lora_kwargs,
+                 )
+@@ -90,7 +266,9 @@
+                     llm = LLM(
+-                        model=model_path,
++                        model=vllm_model_path,
+                         dtype="float32",
+                         gpu_memory_utilization=gpu_memory_utilization,
++                        max_model_len=max_model_len,
+                         tensor_parallel_size=1,
+-                        trust_remote_code=True
++                        trust_remote_code=True,
++                        **lora_kwargs,
+                     )
+@@ -102,6 +280,21 @@
+         # Prepare generation parameters.
+-        sampling_params = SamplingParams(
+-            temperature=0.7,
+-            top_p=0.9,
+-            max_tokens=512
++        sampling_kwargs = {
++            "temperature": temperature,
++            "top_p": top_p,
++            "max_tokens": max_tokens,
++        }
++        if seed is not None:
++            sampling_kwargs["seed"] = seed
++        try:
++            sampling_params = SamplingParams(**sampling_kwargs)
++        except TypeError:
++            if "seed" not in sampling_kwargs:
++                raise
++            print("Current vLLM SamplingParams does not support seed; continuing without seed.")
++            sampling_kwargs.pop("seed")
++            sampling_params = SamplingParams(**sampling_kwargs)
++        print(
++            "Sampling params: "
++            f"temperature={temperature}, top_p={top_p}, max_tokens={max_tokens}, "
++            f"lang={lang}, use_chat_template={use_chat_template}, seed={seed}"
+         )
+@@ -112,2 +305,9 @@
+         raw_outputs = []
++        input_smiles_list = []
++        extract_sources = []
++        answer_closed_list = []
++        finish_reasons = []
++        n_tokens_list = []
++        n_chars_list = []
++        tokenizer = llm.get_tokenizer()
+         
+@@ -134,4 +334,15 @@
+ 
++        sft_eval = os.environ.get("SFT_EVAL_CONTRACT", "0") == "1"
++        sft_system = os.environ.get("SFT_SYSTEM", "")
++        if sft_eval:
++            print(f"[SFT_EVAL_CONTRACT] system={'<empty>' if not sft_system.strip() else repr(sft_system[:60])}")
++        _cot_v2_mode_announce = os.environ.get("COT_V2_EVAL", "").strip().lower()
++        if _cot_v2_mode_announce and _cot_v2_mode_announce != "0":
++            print(f"[COT_V2_EVAL] mode={_cot_v2_mode_announce!r}  "
++                  "(short-circuits legacy U-TOMG-*/COT_INPUT_EVAL/SFT_ALIGNED_PROMPT; "
++                  "uses src/x_r1/cot_v2_prompts shared builder)")
++
+         # Build prompts.
+         for idx, row in tqdm(test_data.iterrows(), total=len(test_data), desc=prompt_desc):
++            input_smiles = None
+             # Build prompt by task/subtask.
+@@ -161,2 +372,3 @@
+                 molecule = row["molecule"]
++                input_smiles = molecule
+                 
+@@ -181,2 +393,3 @@
+                 molecule = row["molecule"]
++                input_smiles = molecule
+                 instruction = row["Instruction"]
+@@ -184,3 +397,61 @@
+             
+-            prompts.append(prompt)
++            if os.environ.get("COT_INPUT_EVAL", "0") == "1" and input_smiles:
++                _instr = row["Instruction"]
++                if input_smiles in _instr:
++                    _instr = _instr.replace(input_smiles, "provided below (as SMILES)")
++                prompt = f"{_instr}\n<input>{input_smiles}</input>"
++            cot_v2_mode = os.environ.get("COT_V2_EVAL", "").strip().lower()
++            if cot_v2_mode and cot_v2_mode != "0" and input_smiles:
++                _cv2 = _load_cot_v2_prompts()
++                _instr = _cv2.replace_inline_molecule(row["Instruction"], input_smiles)
++                _canonical = _cv2.build_canonical_block_from_test_row(task, subtask, row)
++                _user_text = _cv2.build_user_prompt(_instr, _canonical, input_smiles)
++                if cot_v2_mode in ("withops", "v5_withops", "cot_v5_withops"):
++                    _v2_system = _cv2.S_COT_V5_WITHOPS
++                elif cot_v2_mode in (
++                    "site_motif_local_diff_v2",
++                    "local_diff_v2",
++                    "v5_site_motif_local_diff_v2",
++                    "cot_site_motif_local_diff_v2",
++                ):
++                    _v2_system = _cv2.S_SITE_MOTIF_LOCAL_DIFF_V2
++                elif cot_v2_mode in (
++                    "site_motif_local_diff_v2_fs2",
++                    "local_diff_v2_fs2",
++                    "fs2",
++                ):
++                    _v2_system = _cv2.S_SITE_MOTIF_LOCAL_DIFF_V2
++                elif cot_v2_mode in ("minus_goal", "site_motif_minus_goal"):
++                    _v2_system = _cv2.S_SITE_MOTIF_MINUS_GOAL
++                elif cot_v2_mode in ("minus_safeguards", "site_motif_minus_safeguards"):
++                    _v2_system = _cv2.S_SITE_MOTIF_MINUS_SAFEGUARDS
++                elif cot_v2_mode in ("action_only", "site_motif_action_only"):
++                    _v2_system = _cv2.S_SITE_MOTIF_ACTION_ONLY
++                elif cot_v2_mode in ("site_motif_noops", "v5_site_motif_noops", "cot_site_motif_noops"):
++                    _v2_system = _cv2.S_SITE_MOTIF_NOOPS
++                elif cot_v2_mode == "mumo_explanatory_v1":
++                    raise RuntimeError(
++                        "COT_V2_EVAL=mumo_explanatory_v1 reached the "
++                        "TOMG row loop. The early MUMO route should "
++                        "have taken over before any TOMG prompt was "
++                        "built. Set MUMO_CKPT and MUMO_OUTPUT_DIR (or "
++                        "call run_mumo_eval.py directly)."
++                    )
++                else:
++                    _v2_system = _cv2.S_COT_V5_NOOPS
++                prompts.append(format_sft_prompt(tokenizer, _v2_system, _user_text, use_chat_template))
++                input_smiles_list.append(input_smiles)
++                continue
++            if sft_eval:
++                if os.environ.get("SFT_ALIGNED_PROMPT", "0") == "1" and input_smiles:
++                    _instr = row["Instruction"]
++                    if input_smiles in _instr:
++                        _instr = _instr.replace(input_smiles, "provided below (as SMILES)")
++                    user_text = f"{_instr}\nInput molecule (SMILES): {input_smiles}"
++                else:
++                    user_text = row["Instruction"]
++                prompts.append(format_sft_prompt(tokenizer, sft_system, user_text, use_chat_template))
++            else:
++                prompts.append(format_model_prompt(tokenizer, prompt, use_chat_template=use_chat_template))
++            input_smiles_list.append(input_smiles)
+         
+@@ -193,12 +464,27 @@
+         try:
+-            outputs_batch = llm.generate(prompts, sampling_params)
++            if lora_request is not None:
++                outputs_batch = llm.generate(prompts, sampling_params, lora_request=lora_request)
++            else:
++                outputs_batch = llm.generate(prompts, sampling_params)
+             print(f"Generation finished, total {len(outputs_batch)} results")
+             
+-            # Extract SMILES strings.
+             for idx, output in enumerate(tqdm(outputs_batch, desc="Extract SMILES")):
+-                generated_text = output.outputs[0].text
++                o = output.outputs[0]
++                generated_text = o.text
+                 raw_outputs.append(generated_text)
+-                smiles = extract_smiles(generated_text)
++                finish_reasons.append(getattr(o, "finish_reason", None))
++                n_tokens_list.append(len(getattr(o, "token_ids", []) or []))
++                n_chars_list.append(len(generated_text))
++                answer_closed_list.append(bool(
++                    re.search(r"<answer>.*?</answer>", generated_text, re.DOTALL | re.IGNORECASE)
++                ))
++
++                smiles, src = extract_smiles_with_source(
++                    generated_text, input_smiles=input_smiles_list[idx]
++                    )
+                 outputs.append(smiles)
++                extract_sources.append(src)
+             
++            if len(outputs) != len(prompts):
++                raise ValueError("Missing generated molecules")
+             # Save predictions.
+@@ -213,4 +499,10 @@
+                     "prompt": prompts,
++                    "input_smiles": input_smiles_list,
+                     "raw_output": raw_outputs,
+                     "smiles": outputs,
++                    "extract_source": extract_sources,
++                    "answer_closed": answer_closed_list,
++                    "finish_reason": finish_reasons,
++                    "n_tokens": n_tokens_list,
++                    "n_chars": n_chars_list,
+                 }
+@@ -218,3 +510,3 @@
+             print(f"Detailed results saved to: {detailed_file}")
+-            
++
+             # Also save JSONL to avoid CSV issues with multiline outputs.
+@@ -222,4 +514,24 @@
+             with open(jsonl_file, "w", encoding="utf-8") as f:
+-                for p, r, s in zip(prompts, raw_outputs, outputs):
+-                    f.write(json.dumps({"prompt": p, "raw_output": r, "smiles": s}, ensure_ascii=False) + "\n")
++                for p, i, r, s, src, ac, fr, nt, nc in zip(
++                    prompts, input_smiles_list, raw_outputs, outputs,
++                    extract_sources, answer_closed_list, finish_reasons,
++                    n_tokens_list, n_chars_list,
++                ):
++                    f.write(
++                        json.dumps(
++                            {
++                                "prompt": p,
++                                "input_smiles": i,
++                                "raw_output": r,
++                                "smiles": s,
++                                "extract_source": src,
++                                "answer_closed": ac,
++                                "finish_reason": fr,
++                                "n_tokens": nt,
++                                "n_chars": nc,
++                            },
++                            ensure_ascii=False,
++                        )
++                        + "\n"
++                    )
+             print(f"Raw output JSONL saved to: {jsonl_file}")
+@@ -255,3 +567,14 @@
+                         help="GPU memory utilization (0.0-1.0)")
+-    parser.add_argument("--lang", type=str, default="cn", choices=["cn", "en"], help="Prompt language")
++    parser.add_argument("--lang", type=str, default="en", choices=["cn", "en"], help="Prompt language")
++    parser.add_argument("--temperature", type=float, default=0.75, help="Sampling temperature")
++    parser.add_argument("--top_p", type=float, default=0.85, help="Sampling top-p")
++    parser.add_argument("--max_tokens", type=int, default=1024, help="Maximum generated tokens")
++    parser.add_argument("--max_model_len", type=int, default=4096, help="vLLM maximum model context length")
++    parser.add_argument("--seed", type=int, default=None, help="Sampling seed")
++    parser.add_argument(
++        "--use_chat_template",
++        action=argparse.BooleanOptionalAction,
++        default=True,
++        help="Apply the RePO system prompt and model chat template",
++    )
+     
+@@ -268,2 +591,8 @@
+         args.lang,
++        args.temperature,
++        args.top_p,
++        args.max_tokens,
++        args.max_model_len,
++        args.use_chat_template,
++        args.seed,
+     )
+@@ -271,2 +600,2 @@
+ if __name__ == "__main__":
+-    main()
+\ No newline at end of file
++    main()

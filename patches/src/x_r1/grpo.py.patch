@@ -1,0 +1,739 @@
+--- a/src/x_r1/grpo.py
++++ b/src/x_r1/grpo.py
+@@ -10,2 +10,26 @@
+ import transformers
++
++if os.environ.get("REPO_DISABLE_TF32", "0") != "1":
++    torch.backends.cuda.matmul.allow_tf32 = True
++    torch.backends.cudnn.allow_tf32 = True
++    try:
++        torch.set_float32_matmul_precision("high")
++    except Exception:
++        pass
++
++try:
++    from trl.trainer.utils import RepeatSampler as _has_new_trl
++    _TRL_STRIP_LEGACY = True
++except ImportError:
++    _TRL_STRIP_LEGACY = False
++if _TRL_STRIP_LEGACY:
++    for _legacy_flag, _env_stash in (("--vllm_device", "REPO_LEGACY_VLLM_DEVICE"),
++                                      ("--vllm_dtype", "REPO_LEGACY_VLLM_DTYPE")):
++        try:
++            _i = sys.argv.index(_legacy_flag)
++            if _i + 1 < len(sys.argv):
++                os.environ.setdefault(_env_stash, sys.argv[_i + 1])
++            del sys.argv[_i:_i + 2]
++        except ValueError:
++            pass
+ from configs import GRPOConfig
+@@ -16,3 +40,5 @@
+                      get_smile_similarity_reward, get_smile_validity_reward,
++                     get_structure_consistent_optimization_reward,
+                      len_reward)
++from rewards_dirgate import get_dirgated_optimization_reward
+ from transformers import set_seed
+@@ -25,3 +51,2 @@
+ 
+-# System prompt for all tasks
+ SYSTEM_PROMPT = (
+@@ -33,2 +58,117 @@
+ 
++
++def _resolve_grpo_system_prompt(default_prompt):
++    literal = os.environ.get("REPO_GRPO_SYSTEM", "").strip()
++    if literal:
++        logger.info(f"[grpo system] using literal from REPO_GRPO_SYSTEM ({len(literal)} chars)")
++        return literal
++    preset = os.environ.get("REPO_GRPO_SYSTEM_PRESET", "").strip().lower()
++    if not preset or preset == "legacy":
++        return default_prompt
++    if preset in ("v5_noops", "cot_v5_noops"):
++        from cot_v2_prompts import S_COT_V5_NOOPS
++        logger.info("[grpo system] preset=v5_noops -> S_COT_V5_NOOPS")
++        return S_COT_V5_NOOPS
++    if preset in ("v5_withops", "cot_v5_withops"):
++        from cot_v2_prompts import S_COT_V5_WITHOPS
++        logger.info("[grpo system] preset=v5_withops -> S_COT_V5_WITHOPS")
++        return S_COT_V5_WITHOPS
++    if preset in ("site_motif_noops", "v5_site_motif_noops", "cot_site_motif_noops"):
++        from cot_v2_prompts import S_SITE_MOTIF_NOOPS
++        logger.info("[grpo system] preset=site_motif_noops -> S_SITE_MOTIF_NOOPS")
++        return S_SITE_MOTIF_NOOPS
++    if preset in (
++        "site_motif_local_diff_v2",
++        "local_diff_v2",
++        "v5_site_motif_local_diff_v2",
++        "cot_site_motif_local_diff_v2",
++    ):
++        from cot_v2_prompts import S_SITE_MOTIF_LOCAL_DIFF_V2
++        logger.info("[grpo system] preset=site_motif_local_diff_v2 -> S_SITE_MOTIF_LOCAL_DIFF_V2")
++        return S_SITE_MOTIF_LOCAL_DIFF_V2
++    if preset in ("minus_goal", "site_motif_minus_goal"):
++        from cot_v2_prompts import S_SITE_MOTIF_MINUS_GOAL
++        logger.info("[grpo system] preset=minus_goal -> S_SITE_MOTIF_MINUS_GOAL")
++        return S_SITE_MOTIF_MINUS_GOAL
++    if preset in ("minus_safeguards", "site_motif_minus_safeguards"):
++        from cot_v2_prompts import S_SITE_MOTIF_MINUS_SAFEGUARDS
++        logger.info("[grpo system] preset=minus_safeguards -> S_SITE_MOTIF_MINUS_SAFEGUARDS")
++        return S_SITE_MOTIF_MINUS_SAFEGUARDS
++    if preset in ("action_only", "site_motif_action_only"):
++        from cot_v2_prompts import S_SITE_MOTIF_ACTION_ONLY
++        logger.info("[grpo system] preset=action_only -> S_SITE_MOTIF_ACTION_ONLY")
++        return S_SITE_MOTIF_ACTION_ONLY
++    if preset == "mumo_explanatory_v1":
++        from cot_v2_prompts import S_MUMO_EXPLANATORY_V1
++        logger.info("[grpo system] preset=mumo_explanatory_v1 -> S_MUMO_EXPLANATORY_V1 (ARCHIVAL)")
++        return S_MUMO_EXPLANATORY_V1
++    if preset == "mumo_explanatory_v2":
++        from cot_v2_prompts import S_MUMO_EXPLANATORY_V2
++        logger.info("[grpo system] preset=mumo_explanatory_v2 -> S_MUMO_EXPLANATORY_V2")
++        return S_MUMO_EXPLANATORY_V2
++    if preset in ("mumo_sftb_aligned_v2", "aligned_v2", "aligned"):
++        from cot_v2_prompts import S_MUMO_SFTB_ALIGNED_V2
++        logger.info("[grpo system] preset=mumo_sftb_aligned_v2 -> S_MUMO_SFTB_ALIGNED_V2")
++        return S_MUMO_SFTB_ALIGNED_V2
++    if preset in ("smiles", "mumo_smiles", "mumo_smiles_v1"):
++        from cot_v2_prompts import S_MUMO_SMILES_V1
++        logger.info("[grpo system] preset=smiles -> S_MUMO_SMILES_V1")
++        return S_MUMO_SMILES_V1
++    if preset in ("tdc_redesign_v1", "tdc_redesign"):
++        from cot_v2_prompts import S_TDC_REDESIGN_V1
++        logger.info("[grpo system] preset=tdc_redesign_v1 -> S_TDC_REDESIGN_V1")
++        return S_TDC_REDESIGN_V1
++    if preset in ("tdc_sftb_aligned_v1", "tdc_sftb_aligned", "tdc_sftb"):
++        from cot_v2_prompts import S_TDC_SFTB_ALIGNED_V1
++        logger.info("[grpo system] preset=tdc_sftb_aligned_v1 -> S_TDC_SFTB_ALIGNED_V1")
++        return S_TDC_SFTB_ALIGNED_V1
++    if preset in ("tdc_smiles_v1", "tdc_smiles"):
++        from cot_v2_prompts import S_TDC_SMILES_V1
++        logger.info("[grpo system] preset=tdc_smiles_v1 -> S_TDC_SMILES_V1")
++        return S_TDC_SMILES_V1
++    if preset in ("tdc_mumolike_v1", "tdc_mumolike"):
++        from cot_v2_prompts import S_TDC_MUMOLIKE_V1
++        logger.info("[grpo system] preset=tdc_mumolike_v1 -> S_TDC_MUMOLIKE_V1")
++        return S_TDC_MUMOLIKE_V1
++    if preset in ("tdc_explanatory_v2", "tdc_explanatory"):
++        from cot_v2_prompts import S_TDC_EXPLANATORY_V2
++        logger.info("[grpo system] preset=tdc_explanatory_v2 -> S_TDC_EXPLANATORY_V2")
++        return S_TDC_EXPLANATORY_V2
++    if preset in ("tdc_explanatory_v2_compact", "tdc_explanatory_compact"):
++        from cot_v2_prompts import S_TDC_EXPLANATORY_V2_COMPACT
++        logger.info("[grpo system] preset=tdc_explanatory_v2_compact -> S_TDC_EXPLANATORY_V2_COMPACT")
++        return S_TDC_EXPLANATORY_V2_COMPACT
++    if preset in ("tdc_design_control_v1", "tdc_design_control"):
++        from cot_v2_prompts import S_TDC_DESIGN_CONTROL_V1
++        logger.info("[grpo system] preset=tdc_design_control_v1 -> S_TDC_DESIGN_CONTROL_V1")
++        return S_TDC_DESIGN_CONTROL_V1
++    if preset in ("codon_answer_v1", "codon_answer"):
++        from cot_v2_prompts import S_CODON_ANSWER_V1
++        logger.info("[grpo system] preset=codon_answer_v1 -> S_CODON_ANSWER_V1")
++        return S_CODON_ANSWER_V1
++    if preset in ("codon_trace_v1", "codon_trace"):
++        from cot_v2_prompts import S_CODON_TRACE_V1
++        logger.info("[grpo system] preset=codon_trace_v1 -> S_CODON_TRACE_V1")
++        return S_CODON_TRACE_V1
++    raise ValueError(
++        f"REPO_GRPO_SYSTEM_PRESET={preset!r} is not recognized "
++        "(use legacy | v5_noops | v5_withops | site_motif_noops | "
++        "site_motif_local_diff_v2 | mumo_explanatory_v1 | "
++        "mumo_explanatory_v2 | mumo_sftb_aligned_v2 | smiles | "
++        "tdc_redesign_v1 | tdc_sftb_aligned_v1 | tdc_smiles_v1 | "
++        "tdc_mumolike_v1 | tdc_explanatory_v2 | tdc_design_control_v1 | "
++        "codon_answer_v1 | codon_trace_v1, or unset)."
++    )
++
++MULTI_PROP_SUBTASKS = {"bbbp+drd2+plogp", "bbbp+drd2+qed", "bbbp+plogp+qed"}
++
++
++def _normalize_subtask_selection(selection):
++    if (isinstance(selection, list) and len(selection) == 1
++            and isinstance(selection[0], str) and "," in selection[0]):
++        selection = [s.strip() for s in selection[0].split(",") if s.strip()]
++    if isinstance(selection, list) and len(selection) == 1 and selection[0] in MULTI_PROP_SUBTASKS:
++        return selection[0]
++    return selection
++
+ def init_wandb_training(training_args):
+@@ -37,2 +177,11 @@
+     """
++    env_run_name = os.environ.get("WANDB_RUN_NAME") or os.environ.get("WANDB_NAME")
++    if env_run_name:
++        training_args.run_name = env_run_name
++        os.environ["WANDB_NAME"] = env_run_name
++    elif getattr(training_args, "run_name", None) == getattr(training_args, "output_dir", None):
++        run_name = os.path.basename(os.path.normpath(training_args.output_dir))
++        training_args.run_name = run_name
++        os.environ["WANDB_NAME"] = run_name
++
+     if training_args.wandb_entity is not None:
+@@ -48,3 +197,3 @@
+         default="default",
+-        metadata={"help": "Entry variant for consolidated `grpo.py` (default|mumo|pure|noisy_demo|random_mask)"},
++        metadata={"help": "Entry variant for consolidated `grpo.py` (default|mumo|pure|mumo_pure|tdc_pure|codon_pure|rhea_pure)"},
+     )
+@@ -103,3 +252,90 @@
+     )
+-    
++
++    similarity_weight: float = field(
++        default=0.5,
++        metadata={"help": "Weight for input-output similarity in molecule rewards."},
++    )
++    property_weight: float = field(
++        default=0.5,
++        metadata={"help": "Weight for property improvement in MolOpt rewards."},
++    )
++    structure_weight: float = field(
++        default=0.5,
++        metadata={"help": "Weight for group-edit success in MolEdit rewards."},
++    )
++    min_similarity: float = field(
++        default=0.2,
++        metadata={"help": "Minimum input-output similarity required for MolOpt reward."},
++    )
++    structure_min_scaffold_similarity: float = field(
++        default=0.4,
++        metadata={"help": "Minimum input-output similarity required for MolEdit full-molecule scaffold gate."},
++    )
++    structure_min_heavy_atom_retention: float = field(
++        default=0.65,
++        metadata={"help": "Minimum output/input heavy-atom ratio required for MolEdit full-molecule scaffold gate."},
++    )
++    structure_min_output_heavy_atoms: int = field(
++        default=4,
++        metadata={"help": "Minimum output heavy atoms for MolEdit reward; rejects standalone motif fragments."},
++    )
++
++    consistency_floor: float = field(
++        default=0.5,
++        metadata={"help": "Reward floor when answer is correct but think/answer/prompt 3-way consistency fails. Range [0, 1]; 0 → consistency is a hard gate, 1 → consistency has no effect. Sweep {0.3, 0.5, 0.7} in wave4 X1 probe."},
++    )
++    no_extra_edit_tolerance: int = field(
++        default=1,
++        metadata={"help": "Max number of phantom (unintended) group-count diffs allowed before the no_extra_edit soft penalty triggers. 1 absorbs RDKit/SMARTS edge cases without losing the signal."},
++    )
++    no_extra_edit_penalty: float = field(
++        default=0.9,
++        metadata={"help": "Multiplicative penalty when answer has extra unintended group changes. Soft (not a gate); 0.9 = lose 10% reward."},
++    )
++
++    process_lambda: float = field(
++        default=0.0,
++        metadata={"help": "Additive weight on the explicit-B process reward. 0 = bare base reward."},
++    )
++    process_gate_outcome: bool = field(
++        default=False,
++        metadata={"help": "If true, pay the process bonus ONLY when R_outcome>0 (task succeeded). "
++                          "Kills the consistent-but-wrong gradient noise on property tasks. R = R_out + lambda*R_proc*1[R_out>0]."},
++    )
++    codon_target_cai: float = field(
++        default=0.80,
++        metadata={"help": "Codon-Edit CAI success threshold; only used by codon_cai rewards."},
++    )
++
++    process_prm_eps: float = field(
++        default=0.0,
++        metadata={"help": "Token-split PRM weight on THINK tokens only. 0 = stock GRPO."},
++    )
++    process_prm_tau: float = field(
++        default=0.8,
++        metadata={"help": "Binary PRM threshold: process score = 1[C*K*D >= tau]."},
++    )
++    process_prm_family: str = field(
++        default="molopt",
++        metadata={"help": "Verifier family for the token-split PRM score: molopt|structure "
++                          "(MolOpt explicit-B) | structure_v2 (task-specific Add/Del/Sub "
++                          "op+preserve verifier, B=C*K*D_op*D_preserve) | mumo."},
++    )
++    process_prm_signal: str = field(
++        default="binary",
++        metadata={"help": "PRM raw-signal mode before group norm: binary (1[B>=tau], "
++                          "mean-centered) | continuous_kd (0.5K+0.5D) | d_only | min_kd | "
++                          "weighted/strict (structure_v2 only). Continuous modes are z-scored."},
++    )
++
++    repo_s_loss_weight: float = field(
++        default=0.0,
++        metadata={"help": "RePO reference-guidance s_loss weight. 0=plain GRPO (default); "
++                          ">0 selects XRePOTrainerV2 (trl-0.27 RePO port)."},
++    )
++    repo_variant: str = field(
++        default="smiles",
++        metadata={"help": "RePO answer-splice mode for s_loss: smiles | molxml."},
++    )
++
+     # Add data scale and subtask selection parameters
+@@ -119,2 +355,6 @@
+     variant = (variant or "default").strip().lower()
++    mumo_like = variant in {"mumo", "mumo_pure"}
++    tdc_like = variant in {"tdc", "tdc_pure"}
++    codon_like = variant in {"codon", "codon_pure"}
++    rhea_like = variant in {"rhea", "rhea_pure"}
+     # Set seed for reproducibility
+@@ -138,2 +378,3 @@
+     transformers.utils.logging.enable_explicit_format()
++    script_args.subtask_selection = _normalize_subtask_selection(script_args.subtask_selection)
+ 
+@@ -158,5 +399,12 @@
+ 
+-    system_prompt = SYSTEM_PROMPT
+-
+-    use_structure_data = "structure_optimization" in getattr(script_args, "reward_funcs", [])
++    system_prompt = _resolve_grpo_system_prompt(SYSTEM_PROMPT)
++    if os.environ.get("REPO_DISABLE_QWEN_THINK", "0") == "1":
++        system_prompt = f"{system_prompt}\n/no_think"
++        logger.info("REPO_DISABLE_QWEN_THINK=1; appended /no_think to the system prompt.")
++
++    _reward_func_names = set(getattr(script_args, "reward_funcs", []))
++    use_structure_data = bool(
++        {"structure_optimization", "structure_consistent_optimization",
++         "explicit_process_structure", "explicit_process_structure_v2"} & _reward_func_names
++    )
+ 
+@@ -165,4 +413,36 @@
+         # Structure reward requires per-sample structure metadata from the structural JSON dataset.
+-        data = json.load(open("data/structural_opt_light.json", "r"))
++        _struct_path = os.environ.get("REPO_STRUCTURE_TRAIN_JSON") or "data/structural_opt_light.json"
++        logger.info(f"[structure] loading train data from {_struct_path}")
++        data = json.load(open(_struct_path, "r"))
+         df = pd.DataFrame(data)
++        _all_structure_subtasks = ["AddComponent", "SubComponent", "DelComponent"]
++        if script_args.subtask_selection != _all_structure_subtasks:
++            selection = script_args.subtask_selection
++            if isinstance(selection, str):
++                selection = [selection]
++            selection = set(selection or [])
++
++            def _infer_structure_subtask(row):
++                added = str(row.get("added_group") or "").strip()
++                removed = str(row.get("removed_group") or "").strip()
++                if added and removed:
++                    return "SubComponent"
++                if added:
++                    return "AddComponent"
++                if removed:
++                    return "DelComponent"
++                return ""
++
++            df["_repo_subtask"] = df.apply(_infer_structure_subtask, axis=1)
++            before = len(df)
++            df = df[df["_repo_subtask"].isin(selection)].drop(columns=["_repo_subtask"])
++            logger.info(
++                f"[structure] filtered dataset to subtasks={sorted(selection)}: "
++                f"{before} -> {len(df)} examples"
++            )
++            if len(df) == 0:
++                raise ValueError(
++                    f"Structure subtask_selection={script_args.subtask_selection} produced an empty dataset "
++                    f"from {_struct_path}."
++                )
+         ds = Dataset.from_pandas(df)
+@@ -173,8 +453,3 @@
+         eval_dataset = None
+-        if script_args.subtask_selection != ["AddComponent", "SubComponent", "DelComponent"]:
+-            logger.warning(
+-                "reward_funcs includes structure_optimization; forcing structural_opt_light.json even though "
+-                f"subtask_selection={script_args.subtask_selection}."
+-            )
+-    elif variant == "mumo":
++    elif mumo_like:
+         # Match grpo_mumo.py: support structural opt / property opt / multi-prop datasets
+@@ -200,5 +475,6 @@
+         elif script_args.subtask_selection in ["bbbp+drd2+plogp", "bbbp+drd2+qed", "bbbp+plogp+qed"]:
+-            data = json.load(
+-                open(f"data/TRAIN_multi_prop/IND_sft_train_data_{script_args.subtask_selection}.json", "r")
+-            )
++            _mumo_root = os.environ.get("REPO_MUMO_TRAIN_DIR") or "data/TRAIN_multi_prop"
++            _mumo_path = f"{_mumo_root}/IND_sft_train_data_{script_args.subtask_selection}.json"
++            logger.info(f"[mumo] loading train data from {_mumo_path}")
++            data = json.load(open(_mumo_path, "r"))
+             df = pd.DataFrame(data)
+@@ -212,2 +488,83 @@
+         eval_dataset = None
++    elif tdc_like:
++        _tdc_path = os.environ.get("REPO_TDC_TRAIN_JSONL")
++        if not _tdc_path or not os.path.exists(_tdc_path):
++            raise ValueError(
++                f"tdc variant requires REPO_TDC_TRAIN_JSONL to point at a per-task "
++                f"TDC trace jsonl (got {_tdc_path!r}). Refusing to fall back to a "
++                f"non-TDC dataset."
++            )
++        logger.info(f"[tdc] loading train data from {_tdc_path}")
++        _rows = [json.loads(_l) for _l in open(_tdc_path) if _l.strip()]
++        df = pd.DataFrame(_rows)
++        _rename = {"prompt": "problem", "target_smiles": "solution",
++                   "input_smiles": "original_mol"}
++        df = df[[c for c in ("prompt", "target_smiles", "input_smiles", "task")
++                 if c in df.columns]].rename(columns=_rename)
++        logger.info(f"[tdc] {len(df)} examples; columns={list(df.columns)}")
++        ds = Dataset.from_pandas(df)
++        dataset = DatasetDict({"train": ds})
++        train_dataset = None
++        eval_dataset = None
++    elif codon_like:
++        _codon_path = os.environ.get("REPO_CODON_TRAIN_JSONL")
++        if not _codon_path or not os.path.exists(_codon_path):
++            raise ValueError(
++                f"codon variant requires REPO_CODON_TRAIN_JSONL to point at a Codon "
++                f"SFT jsonl (got {_codon_path!r}). Refusing to fall back to a "
++                f"non-Codon dataset."
++            )
++        logger.info(f"[codon] loading train data from {_codon_path}")
++        _rows = [json.loads(_l) for _l in open(_codon_path, encoding="utf-8") if _l.strip()]
++        df = pd.DataFrame(_rows)
++        required = {"prompt", "input_cds", "target_cds"}
++        missing = required - set(df.columns)
++        if missing:
++            raise ValueError(f"Codon train jsonl missing required columns: {sorted(missing)}")
++        keep = [
++            c for c in (
++                "prompt", "target_cds", "input_cds", "task", "row_id",
++                "cai_in", "target_cai", "target_delta", "cai_target",
++                "gc_in", "gc_target", "gc_count_in", "gc_count_target",
++                "gc_min_count", "gc_max_count", "best_unconstrained_gc",
++                "best_unconstrained_gc_count", "best_unconstrained_in_band",
++                "edit_count", "codon_length",
++            )
++            if c in df.columns
++        ]
++        df = df[keep].rename(columns={"prompt": "problem"})
++        df["solution"] = df["target_cds"]
++        logger.info(f"[codon] {len(df)} examples; columns={list(df.columns)}")
++        ds = Dataset.from_pandas(df)
++        dataset = DatasetDict({"train": ds})
++        train_dataset = None
++        eval_dataset = None
++    elif rhea_like:
++        _rhea_path = os.environ.get("REPO_RHEA_TRAIN_JSONL")
++        if not _rhea_path or not os.path.exists(_rhea_path):
++            raise ValueError(
++                f"rhea variant requires REPO_RHEA_TRAIN_JSONL to point at a Rhea "
++                f"SFT jsonl (got {_rhea_path!r}). Refusing to fall back to a "
++                f"non-Rhea dataset."
++            )
++        logger.info(f"[rhea] loading train data from {_rhea_path}")
++        _rows = [json.loads(_l) for _l in open(_rhea_path, encoding="utf-8") if _l.strip()]
++        df = pd.DataFrame(_rows)
++        required = {"prompt", "rhea_state"}
++        missing = required - set(df.columns)
++        if missing:
++            raise ValueError(f"Rhea train jsonl missing required columns: {sorted(missing)}")
++        keep = [
++            c for c in ("prompt", "rhea_state", "row_id", "rhea_id",
++                        "n_species", "edit_depth", "n_ops", "solution")
++            if c in df.columns
++        ]
++        df = df[keep].rename(columns={"prompt": "problem"})
++        if "solution" not in df.columns:
++            df["solution"] = ""
++        logger.info(f"[rhea] {len(df)} examples; columns={list(df.columns)}")
++        ds = Dataset.from_pandas(df)
++        dataset = DatasetDict({"train": ds})
++        train_dataset = None
++        eval_dataset = None
+     else:
+@@ -216,3 +573,4 @@
+         if script_args.subtask_selection == ["LogP", "MR", "QED"]:
+-            dataset_path = f"data/OpenMolIns/{script_args.data_scale}/train.csv"
++            dataset_path = os.environ.get("REPO_MOLOPT_TRAIN_CSV") or f"data/OpenMolIns/{script_args.data_scale}/train.csv"
++            logger.info(f"[molopt] loading train data from {dataset_path}")
+ 
+@@ -264,3 +622,3 @@
+     # Get reward functions
+-    if variant == "mumo":
++    if mumo_like:
+         from rewards_mumo import (  # local import to keep default path untouched
+@@ -279,34 +637,2 @@
+         REWARD_FUNCS_REGISTRY = {
+-            "accuracy": lambda prompts, completions, solutions=None, **kwargs: mumo_accuracy_reward(
+-                completions=completions, solution=solutions
+-            )
+-            if solutions is not None
+-            else [0.0] * len(completions),
+-            "format": lambda prompts, completions, **kwargs: mumo_format_reward(completions=completions),
+-            "reasoning_steps": lambda prompts, completions, **kwargs: mumo_reasoning_steps_reward(completions=completions),
+-            "cosine": lambda prompts, completions, solutions=None, **kwargs: mumo_get_cosine_scaled_reward(
+-                min_value_wrong=script_args.cosine_min_value_wrong,
+-                max_value_wrong=script_args.cosine_max_value_wrong,
+-                min_value_correct=script_args.cosine_min_value_correct,
+-                max_value_correct=script_args.cosine_max_value_correct,
+-                max_len=script_args.cosine_max_len,
+-            )(completions=completions, solution=solutions if solutions is not None else [""] * len(completions)),
+-            "repetition_penalty": lambda prompts, completions, **kwargs: mumo_get_repetition_penalty_reward(
+-                ngram_size=script_args.repetition_n_grams, max_penalty=script_args.repetition_max_penalty
+-            )(completions=completions),
+-            "length": lambda prompts, completions, solutions=None, **kwargs: mumo_len_reward(
+-                prompts=prompts,
+-                completions=completions,
+-                solutions=solutions,
+-                min_tokens=script_args.length_min_tokens if hasattr(script_args, "length_min_tokens") else 100,
+-                target_tokens=script_args.length_target_tokens if hasattr(script_args, "length_target_tokens") else 500,
+-                max_reward=script_args.length_max_reward if hasattr(script_args, "length_max_reward") else 0.8,
+-                reward_curve=script_args.length_reward_curve if hasattr(script_args, "length_reward_curve") else "linear",
+-            ),
+-            "smile_validity": lambda prompts, completions, **kwargs: mumo_get_smile_validity_reward(
+-                extract_pattern=r"<answer>(.*?)</answer>", validity_weight=1.0
+-            )(completions=completions),
+-            "smile_similarity": lambda prompts, completions, **kwargs: mumo_get_smile_similarity_reward(
+-                extract_pattern=r"<answer>(.*?)</answer>"
+-            )(completions=completions),
+             "smile_optimization": lambda prompts, completions, **kwargs: mumo_get_smile_optimization_reward(
+@@ -315,6 +641,11 @@
+                 reference_smiles=None,
++                similarity_weight=script_args.similarity_weight,
++                property_weight=script_args.property_weight,
++                min_similarity=script_args.min_similarity,
+                 extract_pattern=r"<answer>(.*?)</answer>",
+             )(completions=completions, prompts=prompts),
+-            "structure_optimization": lambda prompts, completions, **kwargs: mumo_get_molecular_structure_reward(
+-                extract_pattern=r"<answer>(.*?)</answer>"
++            "structure_optimization": lambda prompts, completions, **kwargs: get_molecular_structure_reward(
++                extract_pattern=r"<answer>(.*?)</answer>",
++                similarity_weight=script_args.similarity_weight,
++                structure_weight=script_args.structure_weight,
+             )(completions=completions, prompts=prompts, **kwargs),
+@@ -323,35 +654,111 @@
+             )(completions=completions, prompts=prompts, **kwargs),
++            "multi_prop_optimization_v7": lambda prompts, completions, **kwargs: get_multi_prop_optimization_reward(
++                task=script_args.subtask_selection, extract_pattern=r"<answer>(.*?)</answer>",
++                aligned=True, multiplicative=True, lexicographic=True, partial_credit=0.3,
++                sim_hinge=True, sim_floor=getattr(script_args, "mumo_sim_floor", 0.50),
++                min_similarity=script_args.min_similarity,
++            )(completions=completions, prompts=prompts, **kwargs),
+         }
+     else:
++        def _mk_tdc(_task):
++            _holder = {}
++            def _reward(prompts, completions, **kwargs):
++                if "fn" not in _holder:
++                    from rewards_tdc import get_tdc_optimization_reward
++                    _holder["fn"] = get_tdc_optimization_reward(
++                        task=_task, similarity_weight=getattr(script_args, "similarity_weight", 0.3),
++                        min_similarity=getattr(script_args, "min_similarity", 0.0))
++                return _holder["fn"](
++                    completions=completions, prompts=prompts,
++                    original_mol=kwargs.get("original_mol", kwargs.get("molecule")),
++                    task=kwargs.get("task"))
++            return _reward
++
++        def _mk_tdc_repo(_task):
++            _holder = {}
++            def _reward(prompts, completions, **kwargs):
++                if "fn" not in _holder:
++                    from rewards_tdc_repo import get_tdc_repo_optimization_reward
++                    _holder["fn"] = get_tdc_repo_optimization_reward(
++                        task=_task,
++                        similarity_weight=getattr(script_args, "similarity_weight", 0.3),
++                        property_weight=getattr(script_args, "property_weight", 0.7),
++                        min_similarity=getattr(script_args, "min_similarity", 0.1))
++                return _holder["fn"](
++                    completions=completions, prompts=prompts,
++                    original_mol=kwargs.get("original_mol", kwargs.get("molecule")),
++                    task=kwargs.get("task"))
++            return _reward
++
++
++        def _codon_reward():
++            _holder = {}
++
++            def _reward(prompts, completions, **kwargs):
++                if "fn" not in _holder:
++                    from rewards_codon import get_codon_cai_reward
++                    _holder["fn"] = get_codon_cai_reward(
++                        target_cai=getattr(script_args, "codon_target_cai", 0.80),
++                        similarity_weight=getattr(script_args, "similarity_weight", 0.3),
++                    )
++                return _holder["fn"](completions=completions, prompts=prompts, **kwargs)
++
++            return _reward
++
++        def _rhea_reward():
++            _holder = {}
++
++            def _reward(prompts, completions, **kwargs):
++                if "fn" not in _holder:
++                    from rewards_rhea import get_rhea_repair_reward
++                    _holder["fn"] = get_rhea_repair_reward(
++                        similarity_weight=getattr(script_args, "similarity_weight", 0.3),
++                    )
++                return _holder["fn"](completions=completions, prompts=prompts, **kwargs)
++
++            return _reward
++
+         REWARD_FUNCS_REGISTRY = {
+-            "accuracy": lambda prompts, completions, solutions=None, **kwargs: accuracy_reward(
+-                completions=completions, solution=solutions
+-            )
+-            if solutions is not None
+-            else [0.0] * len(completions),
+-            "format": lambda prompts, completions, **kwargs: format_reward(completions=completions),
+-            "length": lambda prompts, completions, solutions=None, **kwargs: len_reward(
+-                prompts=prompts,
+-                completions=completions,
+-                solutions=solutions,
+-                min_tokens=script_args.length_min_tokens if hasattr(script_args, "length_min_tokens") else 100,
+-                target_tokens=script_args.length_target_tokens if hasattr(script_args, "length_target_tokens") else 500,
+-                max_reward=script_args.length_max_reward if hasattr(script_args, "length_max_reward") else 0.8,
+-                reward_curve=script_args.length_reward_curve if hasattr(script_args, "length_reward_curve") else "linear",
+-            ),
+-            "smile_validity": lambda prompts, completions, **kwargs: get_smile_validity_reward(
+-                extract_pattern=r"<answer>(.*?)</answer>", validity_weight=1.0
+-            )(completions=completions),
+-            "smile_similarity": lambda prompts, completions, **kwargs: get_smile_similarity_reward(
+-                extract_pattern=r"<answer>(.*?)</answer>"
+-            )(completions=completions),
++            "codon_cai": _codon_reward(),
++            "rhea_repair": _rhea_reward(),
++            "tdc_drd2": _mk_tdc("drd2"),
++            "tdc_qed": _mk_tdc("qed"),
++            "tdc_logp": _mk_tdc("logp"),
++            "tdc_repo_drd2": _mk_tdc_repo("drd2"),
++            "tdc_repo_qed": _mk_tdc_repo("qed"),
++            "tdc_repo_logp": _mk_tdc_repo("logp"),
+             "smile_optimization": lambda prompts, completions, **kwargs: get_smile_optimization_reward(
+-                property_name="logP",
++                property_name=None,
+                 target_direction=None,
+                 reference_smiles=None,
++                similarity_weight=script_args.similarity_weight,
++                property_weight=script_args.property_weight,
++                min_similarity=script_args.min_similarity,
+                 extract_pattern=r"<answer>(.*?)</answer>",
+             )(completions=completions, prompts=prompts),
++            "molopt_dirgate": lambda prompts, completions, **kwargs: get_dirgated_optimization_reward(
++                alpha=script_args.similarity_weight,
++                min_similarity=script_args.min_similarity,
++                extract_pattern=r"<answer>(.*?)</answer>",
++            )(
++                completions=completions, prompts=prompts,
++                original_mol=kwargs.get("original_mol", kwargs.get("molecule")),
++            ),
+             "structure_optimization": lambda prompts, completions, **kwargs: get_molecular_structure_reward(
+-                extract_pattern=r"<answer>(.*?)</answer>"
+-            )(completions=completions, prompts=prompts, **kwargs),
++                extract_pattern=r"<answer>(.*?)</answer>",
++                similarity_weight=script_args.similarity_weight,
++                structure_weight=script_args.structure_weight,
++                min_scaffold_similarity=script_args.structure_min_scaffold_similarity,
++                min_heavy_atom_retention=script_args.structure_min_heavy_atom_retention,
++                min_output_heavy_atoms=script_args.structure_min_output_heavy_atoms,
++            )(
++                completions=completions, prompts=prompts,
++                original_mol=kwargs.get("original_mol", kwargs.get("molecule")),
++                target_mol=kwargs.get("target_mol", kwargs.get("output")),
++                removed_group=kwargs.get("removed_group"),
++                added_group=kwargs.get("added_group"),
++                **{k: v for k, v in kwargs.items()
++                   if k not in ("original_mol", "target_mol", "molecule", "output",
++                                "removed_group", "added_group")},
++            ),
+         }
+@@ -359,2 +766,7 @@
+     reward_func_names = script_args.reward_funcs
++    for _fn, _nm in zip(reward_funcs, reward_func_names):
++        try:
++            _fn.__name__ = _nm
++        except (AttributeError, TypeError):
++            pass
+ 
+@@ -379,7 +791,9 @@
+     logger.info("*** Initializing model kwargs ***")
++    _dtype_str = getattr(model_args, "torch_dtype", None) or getattr(model_args, "dtype", None)
+     torch_dtype = (
+-        model_args.torch_dtype if model_args.torch_dtype in ["auto", None] else getattr(torch, model_args.torch_dtype)
+-    )
+-
+-    training_args.gradient_checkpointing = False
++        _dtype_str if _dtype_str in ["auto", None] else getattr(torch, _dtype_str)
++    )
++
++    if os.environ.get("REPO_KEEP_GRADIENT_CHECKPOINTING", "0") != "1":
++        training_args.gradient_checkpointing = False
+     model_kwargs = dict(
+@@ -388,5 +802,11 @@
+         attn_implementation=model_args.attn_implementation,
+-        torch_dtype=torch_dtype,
+-        use_cache=False if training_args.gradient_checkpointing else True,
+-    )
++    )
++    import inspect as _inspect
++    from transformers import AutoModelForCausalLM as _AM
++    _fp_params = _inspect.signature(_AM.from_pretrained).parameters
++    if torch_dtype is not None:
++        if "dtype" in _fp_params or any(p.kind == p.VAR_KEYWORD for p in _fp_params.values()):
++            model_kwargs["dtype"] = torch_dtype
++        else:
++            model_kwargs["torch_dtype"] = torch_dtype
+ 
+@@ -399,2 +819,14 @@
+     trainer_cls = XGRPOTrainer
++    repo_kwargs = {}
++    if getattr(script_args, "repo_s_loss_weight", 0.0) and script_args.repo_s_loss_weight > 0:
++        from x_repo_trainer_v2 import XRePOTrainerV2
++        trainer_cls = XRePOTrainerV2
++        repo_kwargs = {
++            "repo_s_loss_weight": float(script_args.repo_s_loss_weight),
++            "repo_variant": getattr(script_args, "repo_variant", "smiles"),
++        }
++        print(f"[grpo.py] RePO mode: XRePOTrainerV2 s_loss_weight={script_args.repo_s_loss_weight} "
++              f"variant={repo_kwargs['repo_variant']}", flush=True)
++
++    trainer_variant = "pure" if variant in {"mumo_pure", "tdc_pure", "rna_pure", "codon_pure", "rhea_pure"} else variant
+ 
+@@ -404,5 +836,9 @@
+         reward_funcs=reward_funcs,
+-        reward_func_names=reward_func_names,  
++        reward_func_names=reward_func_names,
+         args=training_args,
+-        variant=variant,
++        variant=trainer_variant,
++        process_prm_eps=getattr(script_args, "process_prm_eps", 0.0),
++        process_prm_tau=getattr(script_args, "process_prm_tau", 0.8),
++        process_prm_family=getattr(script_args, "process_prm_family", "molopt"),
++        process_prm_signal=getattr(script_args, "process_prm_signal", "binary"),
+         train_dataset=dataset[script_args.dataset_train_split],
+@@ -413,2 +849,3 @@
+         callbacks=get_callbacks(training_args, model_args),
++        **repo_kwargs,
+     )
+@@ -436,16 +873,17 @@
+     ##################################
+-    logger.info("*** Save model ***")
+-    trainer.save_model(training_args.output_dir)
+-    logger.info(f"Model saved to {training_args.output_dir}")
+-
+-    # Save everything else on main process
+-    kwargs = {
+-        "dataset_name": script_args.dataset_name,
+-        "tags": ["X-R1"],
+-    }
+-    if trainer.accelerator.is_main_process:
+-        trainer.create_model_card(**kwargs)
+-        # Restore k,v cache for fast inference
+-        trainer.model.config.use_cache = True
+-        trainer.model.config.save_pretrained(training_args.output_dir)
++    if os.environ.get("REPO_SKIP_FINAL_SAVE", "0") == "1":
++        logger.info("*** Skip final model save because REPO_SKIP_FINAL_SAVE=1 ***")
++    else:
++        logger.info("*** Save model ***")
++        trainer.save_model(training_args.output_dir)
++        logger.info(f"Model saved to {training_args.output_dir}")
++
++        kwargs = {
++            "dataset_name": script_args.dataset_name,
++            "tags": ["X-R1"],
++        }
++        if trainer.accelerator.is_main_process:
++            trainer.create_model_card(**kwargs)
++            trainer.model.config.use_cache = True
++            trainer.model.config.save_pretrained(training_args.output_dir)
+ 
+@@ -461,3 +899,6 @@
+     parser = TrlParser((GRPOScriptArguments, GRPOConfig, ModelConfig))
+-    script_args, training_args, model_args = parser.parse_args_and_config()
++    try:
++        script_args, training_args, model_args = parser.parse_args_and_config(fail_with_unknown_args=False)
++    except TypeError:
++        script_args, training_args, model_args = parser.parse_args_and_config()
+ 

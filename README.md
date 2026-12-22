@@ -1,1 +1,127 @@
-# TRACE
+# Do What You Say: Towards Verifiable Reasoning for Scientific Editing
+
+**ICLR 2027** · [Datasets](https://huggingface.co/datasets/tianle233/TRACE) · [Checkpoints](https://huggingface.co/tianle233/TRACE) · [License](LICENSE) · [Citation](#citation)
+
+Tianle Zhang¹, Wanlong Fang¹², Jiaqi Zhu¹, Wen Tao¹, Ying-Peng Tang¹, Alvin Chan¹³⁴
+
+Nanyang Technological University, Singapore<br>
+¹ College of Computing and Data Science<br>
+² Artificial Intelligence-X (AI-X) @ NTU, Interdisciplinary Graduate Programme<br>
+³ Lee Kong Chian School of Medicine<br>
+⁴ Centre of AI in Medicine (C-AIM)
+
+TRACE trains a model to state a checkable edit contract before generating an answer. The evaluators compare the contract with the input and generated output independently of task success.
+
+## Evaluate a released checkpoint
+
+Use Linux, Python 3.10, Git, GNU patch and curl. Training and generation require CUDA. Run commands from the repository root.
+
+```bash
+git clone https://github.com/ztlmememe/TRACE.git
+cd TRACE
+python -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements.txt
+python prepare.py
+python -m unittest discover -s tests
+
+ckpt=tomg/Qwen3-1.7B-tomg-trace-sft
+hf download tianle233/TRACE --include "$ckpt/*" --local-dir models
+CUDA_VISIBLE_DEVICES=0 python run.py eval tomg --stage sft --task molopt \
+  --model "models/$ckpt" --seeds 42 --out runs/tomg-eval
+```
+
+[prepare.py](prepare.py) downloads a [fixed dataset revision](https://huggingface.co/datasets/tianle233/TRACE/tree/b11eb43d47176269bacda4e3c6a4fe1d52f29770) and reads a [fixed RePO revision](https://github.com/tmlr-group/RePO/tree/af29592875d8c834884d53bc601a6eb4c83a631b). It applies [source changes](patches) and stages the training code, scoring utilities and data links in a disposable `.runtime/` directory. Edit [src](src), [scripts](scripts) or the patches and rerun preparation after changing code. With existing snapshots use `python prepare.py --offline --upstream /path/to/RePO --data /path/to/data`.
+
+## Train TOMG
+
+The default backbone is Qwen3-1.7B. SFT uses all six TOMG tasks. Each GRPO run starts from the same SFT checkpoint. Choose a fresh output directory for each run.
+
+```bash
+python run.py build tomg
+CUDA_VISIBLE_DEVICES=0,1 python run.py train tomg --stage sft --out runs/sft
+for task in molopt structure; do
+  CUDA_VISIBLE_DEVICES=0 python run.py train tomg --task "$task" --stage grpo \
+    --model runs/sft --out "runs/grpo-$task"
+  CUDA_VISIBLE_DEVICES=0 python run.py eval tomg --task "$task" --stage grpo \
+    --model "runs/grpo-$task" --out "runs/eval-$task"
+done
+```
+
+The build command checks rendered completions against the supervised targets. TOMG uses the aligned input pairs and edit facts in the Narrative file. The Narrative and Narrative + Ops files share IDs with TRACE and Answer. Training reads the fixed splits directly. The optional `--dry-run` prints the resolved training recipe or evaluation commands.
+
+| Benchmark | Task values | Paper tables | Configuration |
+|---|---|---|---|
+| TOMG | `molopt`, `structure` | 1, 4–5, 10, 35–38 | [TOMG](configs/tomg) |
+| MUMO | `bdp`, `bdq`, `bpq` | 39 | [MUMO](configs/mumo) |
+| TDC | `qed`, `drd2`, `logp` | 40 | [TDC](configs/tdc) |
+| Codon | omit `--task` | 6 | [Codon](configs/codon) |
+| Rhea | omit `--task` | 7 | [Rhea](configs/rhea) |
+
+For MUMO and TDC, pass the same task to build, SFT, GRPO and evaluation. To train Answer-only, use `--arm answer` at each stage and start GRPO from that arm's SFT checkpoint. RePO starts from the base model with `--stage repo`. For the TOMG optimizer experiments use `--stage gspo`, `rloo` or `cispo` in place of GRPO on the 1.7B model.
+
+### Baselines and backbones
+
+```bash
+python run.py train tomg --arm answer --stage sft --out runs/answer-sft
+python run.py train tomg --arm answer --stage grpo --task molopt \
+  --model runs/answer-sft --out runs/answer-rl
+```
+
+TOMG RePO on 1.7B, 4B and Gemma uses a separate vLLM server. Reserve a different GPU for it. For example, on 4B run the two commands in separate terminals.
+
+```bash
+CUDA_VISIBLE_DEVICES=1 trl vllm-serve --model Qwen/Qwen3-4B --host 127.0.0.1 --port 8000
+CUDA_VISIBLE_DEVICES=0 python run.py train tomg --scale 4b --task molopt --stage repo --out runs/repo-4b
+```
+
+TOMG accepts `--scale 1.7b`, `4b`, `8b`, `llama` and `gemma`. Match the server model to the training recipe and reserve the configured number of training GPUs. For gated base models, accept the upstream terms and authenticate with `hf auth login`. For Gemma, merge the SFT LoRA weights before fitting a new GRPO adapter. Merge the GRPO adapter before evaluation.
+
+```bash
+python run.py train tomg --scale gemma --stage sft --out runs/gemma-sft
+python scripts/merge_lora.py --adapter_dir runs/gemma-sft --out_dir runs/gemma-merged
+python run.py train tomg --scale gemma --stage grpo --task structure \
+  --model runs/gemma-merged --out runs/gemma-rl
+python scripts/merge_lora.py --adapter_dir runs/gemma-rl --out_dir runs/gemma-final
+```
+
+### Task dependencies
+
+- **MUMO** uses ADMET and DRD2 scoring services bound to loopback. In a separate Python 3.10 environment, install `python -m pip install -r requirements-mumo.txt`. From `.runtime/` start `python multiprop_utils/admetModel_api_batch.py` and `python multiprop_utils/drd2Model_api_batch.py` in separate terminals. Use the main environment for training and evaluation. BDP combines BBBP, DRD2 and penalized LogP. BDQ replaces LogP with QED. BPQ combines BBBP, penalized LogP and QED.
+- **TDC** uses curated pairs and their fact records for rendering. Run `python run.py oracles tdc` before reward training or evaluation. It downloads two TDC oracle files from Harvard Dataverse and verifies SHA-256. Set `TDC_ORACLE_DIR` to use an existing copy.
+- **Codon** requires separately obtained [CodonBERT data](https://github.com/Sanofi-Public/CodonBERT) under the [artifact license](https://github.com/Sanofi-Public/CodonBERT/blob/master/ARTIFACT_LICENSE.md). Supply the directory containing `train_samples.csv` and `eval.csv`. The builder checks all three splits against the released indices. Use `--split dev` to select checkpoints before testing. The paper selected TRACE step 261 and Answer step 348. The final TRACE step is a different checkpoint.
+- **Rhea** uses reaction-disjoint partitions. The builder checks each generated training, development and test record against the released data.
+
+```bash
+python run.py build mumo --task bdq
+python run.py build tdc --task qed
+python run.py build codon --raw /path/to/CodonBERT/data
+python run.py build rhea
+python run.py train rhea --stage sft --out runs/rhea-sft
+python run.py train rhea --stage grpo --model runs/rhea-sft --out runs/rhea-rl
+python run.py eval rhea --split dev --model runs/rhea-rl --out runs/rhea-dev
+```
+
+## Evaluation and scope
+
+Default generation seeds are 42, 43 and 44. MUMO uses 256 output tokens for Answer, 768 for TRACE and 1,024 for RePO across all seeds. Select the matching arm and stage when evaluating. The molecular evaluators report success rate, similarity and the mean of the per-example products of success and similarity. The [contract checks](scripts/consistency) use the raw generations. For cross-scale contract comparisons use seed 42. Codon and Rhea compute their native checks within their evaluators. Rhea uses success rate for the paper comparison.
+
+The training code prioritizes the full supervised completion over a coexisting answer field, groups reference-dependent scores by input, and passes the source molecule to structural scoring. These corrections and the uniform MUMO limits can change a retraining or reevaluation compared with earlier runs. The release uses TRL 0.27.2 for the RePO interface. Checkpoint availability is listed in the [model file tree](https://huggingface.co/tianle233/TRACE/tree/main). A recipe does not imply that the corresponding weights are available.
+
+## License and acknowledgments
+
+The [MIT + NO CLAUDE license](LICENSE) applies to our original code and configurations. This license restricts use by the parties listed in Section 2. [RePO](https://github.com/tmlr-group/RePO), upstream dependencies, datasets and base models retain their respective terms. See the [dataset card](https://huggingface.co/datasets/tianle233/TRACE#sources-and-terms) and [model card](https://huggingface.co/tianle233/TRACE#licenses).
+
+We thank the authors of RePO, TOMG-Bench, MuMOInstruct, TDC, CodonBERT and Rhea. We acknowledge support from Singapore's Ministry of Education, National Research Foundation, AI Singapore, A*STAR and Nanyang Technological University, and computing resources from the [National Supercomputing Centre, Singapore](https://www.nscc.sg).
+
+## Citation
+
+```bibtex
+@inproceedings{zhang2027trace,
+  title={Do What You Say: Towards Verifiable Reasoning for Scientific Editing},
+  author={Zhang, Tianle and Fang, Wanlong and Zhu, Jiaqi and Tao, Wen and Tang, Ying-Peng and Chan, Alvin},
+  booktitle={International Conference on Learning Representations},
+  year={2027},
+  url={https://github.com/ztlmememe/TRACE}
+}
+```

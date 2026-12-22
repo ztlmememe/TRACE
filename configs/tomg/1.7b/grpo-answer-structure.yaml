@@ -1,0 +1,75 @@
+model_name_or_path: Qwen/Qwen3-1.7B
+model_revision: main
+torch_dtype: bfloat16
+attn_implementation: sdpa
+dataset_name: data/tomg
+num_processes: 1
+data_scale: light
+subtask_selection:
+- AddComponent
+- SubComponent
+- DelComponent
+bf16: true
+use_vllm: true
+vllm_device: auto
+vllm_gpu_memory_utilization: 0.45
+vllm_max_model_len: 4096
+vllm_max_model_length: 4096
+vllm_mode: colocate
+vllm_enable_sleep_mode: true
+do_eval: false
+eval_strategy: 'no'
+gradient_accumulation_steps: 4
+gradient_checkpointing: true
+gradient_checkpointing_kwargs:
+  use_reentrant: false
+beta: 0.04
+learning_rate: 5.0e-06
+log_level: info
+logging_steps: 1
+logging_strategy: steps
+lr_scheduler_type: cosine
+max_prompt_length: 768
+num_generations: 8
+max_completion_length: 768
+max_steps: -1
+num_train_epochs: 4
+overwrite_output_dir: false
+per_device_eval_batch_size: 1
+per_device_train_batch_size: 8
+push_to_hub: false
+report_to: none
+save_strategy: epoch
+save_only_model: true
+seed: 42
+temperature: 0.6
+rollout_top_p: 0.95
+rollout_top_k: 20
+rollout_repetition_penalty: 1.1
+warmup_ratio: 0.05
+log_rewards: true
+log_reward_breakdown: true
+reward_logging_steps: 1
+reward_funcs:
+- structure_optimization
+reward_weights:
+  structure_optimization: 1.0
+similarity_threshold: 0.1
+n_bits: 1024
+reward_mode: average
+similarity_weight: 0.3
+property_weight: 0.7
+structure_weight: 0.7
+min_similarity: 0.1
+structure_min_scaffold_similarity: 0.4
+structure_min_heavy_atom_retention: 0.65
+structure_min_output_heavy_atoms: 4
+length_min_tokens: 100
+length_target_tokens: 500
+length_max_reward: 0.8
+length_reward_curve: linear
+length_kwargs:
+  min_tokens: 100
+  target_tokens: 500
+  max_reward: 0.8
+  reward_curve: linear

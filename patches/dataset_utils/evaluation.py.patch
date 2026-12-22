@@ -1,0 +1,11 @@
+--- a/dataset_utils/evaluation.py
++++ b/dataset_utils/evaluation.py
+@@ -2,2 +2,3 @@
+ from rdkit import RDConfig
++from rdkit import RDLogger
+ from rdkit.Chem import Descriptors
+@@ -11,2 +12,4 @@
+ import torch
++
++RDLogger.DisableLog("rdApp.*")
+ 

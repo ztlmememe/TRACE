@@ -1,0 +1,429 @@
+--- a/src/x_r1/repo.py
++++ b/src/x_r1/repo.py
+@@ -10,2 +10,18 @@
+ import transformers
++
++try:
++    from trl.trainer.utils import RepeatSampler as _has_new_trl
++    _TRL_STRIP_LEGACY = True
++except ImportError:
++    _TRL_STRIP_LEGACY = False
++if _TRL_STRIP_LEGACY:
++    for _legacy_flag, _env_stash in (("--vllm_device", "REPO_LEGACY_VLLM_DEVICE"),
++                                      ("--vllm_dtype", "REPO_LEGACY_VLLM_DTYPE")):
++        try:
++            _i = sys.argv.index(_legacy_flag)
++            if _i + 1 < len(sys.argv):
++                os.environ.setdefault(_env_stash, sys.argv[_i + 1])
++            del sys.argv[_i:_i + 2]
++        except ValueError:
++            pass
+ from configs import GRPOConfig
+@@ -22,3 +38,8 @@
+ from utils.callbacks import get_callbacks
+-from x_repo_trainer import XGRPOTrainer
++try:
++    from x_repo_trainer import XGRPOTrainer
++    _REPO_USE_V2 = False
++except Exception:
++    from x_repo_trainer_v2 import XRePOTrainerV2
++    _REPO_USE_V2 = True
+ 
+@@ -34,2 +55,22 @@
+ 
++MULTI_PROP_SUBTASKS = {"bbbp+drd2+plogp", "bbbp+drd2+qed", "bbbp+plogp+qed"}
++PROPERTY_SUBTASKS = {"LogP", "MR", "QED"}
++STRUCTURE_SUBTASKS = {"AddComponent", "SubComponent", "DelComponent"}
++
++
++def _normalize_subtask_selection(selection):
++    if isinstance(selection, list) and len(selection) == 1 and selection[0] in MULTI_PROP_SUBTASKS:
++        return selection[0]
++    return selection
++
++
++def _is_subtask_subset(selection, allowed):
++    if selection == "all":
++        return False
++    if isinstance(selection, str):
++        return selection in allowed
++    if isinstance(selection, list):
++        return bool(selection) and set(selection).issubset(allowed)
++    return False
++
+ def init_wandb_training(training_args):
+@@ -38,4 +79,20 @@
+     """
++    env_run_name = os.environ.get("WANDB_RUN_NAME") or os.environ.get("WANDB_NAME")
++    if env_run_name:
++        training_args.run_name = env_run_name
++        os.environ["WANDB_NAME"] = env_run_name
++    elif getattr(training_args, "run_name", None) == getattr(training_args, "output_dir", None):
++        run_name = os.path.basename(os.path.normpath(training_args.output_dir))
++        training_args.run_name = run_name
++        os.environ["WANDB_NAME"] = run_name
++
++    env_entity = os.environ.get("WANDB_ENTITY")
++    if env_entity:
++        training_args.wandb_entity = env_entity
+     if training_args.wandb_entity is not None:
+         os.environ["WANDB_ENTITY"] = training_args.wandb_entity
++
++    env_project = os.environ.get("WANDB_PROJECT")
++    if env_project:
++        training_args.wandb_project = env_project
+     if training_args.wandb_project is not None:
+@@ -49,3 +106,3 @@
+         default="default",
+-        metadata={"help": "Entry variant for consolidated `repo.py` (default|mumo|noisy_demo|random_mask)"},
++        metadata={"help": "Entry variant for consolidated `repo.py` (default|mumo)"},
+     )
+@@ -105,2 +162,29 @@
+     
++    similarity_weight: float = field(
++        default=0.5,
++        metadata={"help": "Weight for input-output similarity in molecule rewards. Paper default 0.5; v2 patch = 0.3."},
++    )
++    property_weight: float = field(
++        default=0.5,
++        metadata={"help": "Weight for property improvement in MolOpt reward. Paper default 0.5; v2 patch = 0.7."},
++    )
++    structure_weight: float = field(
++        default=0.5,
++        metadata={"help": "Weight for group-edit success in MolEdit reward. Paper default 0.5; v2 patch = 0.7."},
++    )
++    min_similarity: float = field(
++        default=0.2,
++        metadata={"help": "Minimum input-output similarity required for MolOpt reward to be nonzero. Paper default 0.2; v2 patch = 0.1."},
++    )
++
++    process_lambda: float = field(
++        default=0.0,
++        metadata={"help": "Additive weight on the explicit-B process reward. 0 = bare base reward."},
++    )
++    process_gate_outcome: bool = field(
++        default=False,
++        metadata={"help": "If true, pay the process bonus ONLY when R_outcome>0. "
++                          "R = R_out + lambda*R_proc*1[R_out>0]."},
++    )
++
+     # Add data scale and subtask selection parameters
+@@ -110,3 +194,3 @@
+     )
+-    
++
+     subtask_selection: list[str] = field(
+@@ -192,2 +276,3 @@
+     transformers.utils.logging.enable_explicit_format()
++    script_args.subtask_selection = _normalize_subtask_selection(script_args.subtask_selection)
+ 
+@@ -213,4 +298,14 @@
+     system_prompt = SYSTEM_PROMPT
+-
+-    use_structure_data = "structure_optimization" in getattr(script_args, "reward_funcs", [])
++    if os.environ.get("REPO_DISABLE_QWEN_THINK", "0") == "1":
++        system_prompt = f"{system_prompt}\n/no_think"
++        logger.info("REPO_DISABLE_QWEN_THINK=1; appended /no_think to the system prompt.")
++    if variant == "tdc":
++        from cot_v2_prompts import S_TDC_REDESIGN_V1
++        system_prompt = S_TDC_REDESIGN_V1
++        logger.info("[tdc] RePO using S_TDC_REDESIGN_V1 system (CoT redesign).")
++
++    use_structure_data = bool(
++        {"structure_optimization", "explicit_process_structure"}
++        & set(getattr(script_args, "reward_funcs", []))
++    )
+ 
+@@ -221,3 +316,19 @@
+ 
+-    if use_structure_data:
++    if variant == "tdc":
++        _tdc_path = os.environ.get("REPO_TDC_TRAIN_JSONL")
++        if not _tdc_path or not os.path.exists(_tdc_path):
++            raise ValueError(
++                f"tdc variant requires REPO_TDC_TRAIN_JSONL to point at a per-task TDC "
++                f"trace jsonl (got {_tdc_path!r})."
++            )
++        _rows = [json.loads(_l) for _l in open(_tdc_path) if _l.strip()]
++        df = pd.DataFrame(_rows)
++        _rename = {"prompt": "problem", "target_smiles": "solution", "input_smiles": "original_mol"}
++        df = df[[c for c in ("prompt", "target_smiles", "input_smiles", "task") if c in df.columns]].rename(columns=_rename)
++        ds = Dataset.from_pandas(df)
++        dataset = DatasetDict({"train": ds})
++        train_dataset = None
++        eval_dataset = None
++        logger.info(f"[tdc] loaded {len(df)} rows from {_tdc_path}; columns={list(df.columns)}")
++    elif use_structure_data:
+         # Structure reward requires per-sample structure metadata from the structural JSON dataset.
+@@ -231,3 +342,3 @@
+         eval_dataset = None
+-        if script_args.subtask_selection != ["AddComponent", "SubComponent", "DelComponent"]:
++        if not _is_subtask_subset(script_args.subtask_selection, STRUCTURE_SUBTASKS):
+             logger.warning(
+@@ -238,3 +349,3 @@
+         # Match GRPO MuMo variant behavior: support structural opt / property opt / multi-prop datasets.
+-        if script_args.subtask_selection == ["AddComponent", "SubComponent", "DelComponent"]:
++        if _is_subtask_subset(script_args.subtask_selection, STRUCTURE_SUBTASKS):
+             data = json.load(open("data/structural_opt_light.json", "r"))
+@@ -245,3 +356,3 @@
+             dataset = dataset.rename_column("output", "solution")
+-        elif script_args.subtask_selection == ["LogP", "MR", "QED"]:
++        elif _is_subtask_subset(script_args.subtask_selection, PROPERTY_SUBTASKS):
+             dataset_path = f"data/OpenMolIns/{script_args.data_scale}/train.csv"
+@@ -271,3 +382,3 @@
+         # OpenMolIns Property Optimization (default + noisy_demo)
+-        if script_args.subtask_selection == ["LogP", "MR", "QED"]:
++        if _is_subtask_subset(script_args.subtask_selection, PROPERTY_SUBTASKS):
+             dataset_path = f"data/OpenMolIns/{script_args.data_scale}/train.csv"
+@@ -284,31 +395,2 @@
+                 logger.info(f"Filtered dataset size: {len(df)} examples")
+-
+-            if variant == "noisy_demo":
+-                noise_prob = float(getattr(script_args, "noise_prob", 0.0))
+-                noise_bucket_key = getattr(script_args, "noise_bucket_key", None)
+-                noise_rebuild = bool(getattr(script_args, "noise_rebuild", False))
+-
+-                cache_path = None
+-                if noise_prob > 0.0:
+-                    kind = "bucket" if isinstance(noise_bucket_key, str) and len(noise_bucket_key) > 0 else "global"
+-                    p_tag = f"p{int(round(noise_prob * 100))}"
+-                    cache_name = f"train.noisy_{kind}_{p_tag}.csv"
+-                    cache_path = os.path.join(dataset_dir, cache_name)
+-
+-                if cache_path is not None and os.path.exists(cache_path) and not noise_rebuild:
+-                    logger.info(f"[noisy_demo] Loading cached noisy dataset: {cache_path}")
+-                    df = pd.read_csv(cache_path)
+-                else:
+-                    if noise_prob > 0.0:
+-                        df_noisy = _apply_batch_shuffle_noise(
+-                            df=df.copy(),
+-                            seed=int(training_args.seed),
+-                            p=noise_prob,
+-                            bucket_key=noise_bucket_key if isinstance(noise_bucket_key, str) else None,
+-                        )
+-                        if cache_path is not None:
+-                            logger.info(f"[noisy_demo] Saving cached noisy dataset to: {cache_path}")
+-                            os.makedirs(os.path.dirname(cache_path), exist_ok=True)
+-                            df_noisy.to_csv(cache_path, index=False)
+-                        df = df_noisy
+ 
+@@ -354,34 +436,2 @@
+         REWARD_FUNCS_REGISTRY = {
+-            "accuracy": lambda prompts, completions, solutions=None, **kwargs: mumo_accuracy_reward(
+-                completions=completions, solution=solutions
+-            )
+-            if solutions is not None
+-            else [0.0] * len(completions),
+-            "format": lambda prompts, completions, **kwargs: mumo_format_reward(completions=completions),
+-            "reasoning_steps": lambda prompts, completions, **kwargs: mumo_reasoning_steps_reward(completions=completions),
+-            "cosine": lambda prompts, completions, solutions=None, **kwargs: mumo_get_cosine_scaled_reward(
+-                min_value_wrong=script_args.cosine_min_value_wrong,
+-                max_value_wrong=script_args.cosine_max_value_wrong,
+-                min_value_correct=script_args.cosine_min_value_correct,
+-                max_value_correct=script_args.cosine_max_value_correct,
+-                max_len=script_args.cosine_max_len,
+-            )(completions=completions, solution=solutions if solutions is not None else [""] * len(completions)),
+-            "repetition_penalty": lambda prompts, completions, **kwargs: mumo_get_repetition_penalty_reward(
+-                ngram_size=script_args.repetition_n_grams, max_penalty=script_args.repetition_max_penalty
+-            )(completions=completions),
+-            "length": lambda prompts, completions, solutions=None, **kwargs: mumo_len_reward(
+-                prompts=prompts,
+-                completions=completions,
+-                solutions=solutions,
+-                min_tokens=script_args.length_min_tokens if hasattr(script_args, "length_min_tokens") else 100,
+-                target_tokens=script_args.length_target_tokens if hasattr(script_args, "length_target_tokens") else 500,
+-                max_reward=script_args.length_max_reward if hasattr(script_args, "length_max_reward") else 0.8,
+-                reward_curve=script_args.length_reward_curve if hasattr(script_args, "length_reward_curve") else "linear",
+-            ),
+-            "smile_validity": lambda prompts, completions, **kwargs: mumo_get_smile_validity_reward(
+-                extract_pattern=r"<answer>(.*?)</answer>", validity_weight=1.0
+-            )(completions=completions),
+-            "smile_similarity": lambda prompts, completions, **kwargs: mumo_get_smile_similarity_reward(
+-                extract_pattern=r"<answer>(.*?)</answer>"
+-            )(completions=completions),
+             "smile_optimization": lambda prompts, completions, **kwargs: mumo_get_smile_optimization_reward(
+@@ -392,3 +442,3 @@
+             )(completions=completions, prompts=prompts),
+-            "structure_optimization": lambda prompts, completions, **kwargs: mumo_get_molecular_structure_reward(
++            "structure_optimization": lambda prompts, completions, **kwargs: get_molecular_structure_reward(
+                 extract_pattern=r"<answer>(.*?)</answer>"
+@@ -400,39 +450,22 @@
+     else:
++        def _mk_tdc(_task):
++            from rewards_tdc import get_tdc_optimization_reward
++            _fn = get_tdc_optimization_reward(
++                task=_task, similarity_weight=script_args.similarity_weight,
++                min_similarity=getattr(script_args, "min_similarity", 0.0))
++            return lambda prompts, completions, **kwargs: _fn(
++                completions=completions, prompts=prompts,
++                original_mol=kwargs.get("original_mol", kwargs.get("molecule")),
++                task=kwargs.get("task"))
+         REWARD_FUNCS_REGISTRY = {
+-            "accuracy": lambda prompts, completions, solutions=None, **kwargs: accuracy_reward(
+-                completions=completions, solution=solutions
+-            )
+-            if solutions is not None
+-            else [0.0] * len(completions),
+-            "format": lambda prompts, completions, **kwargs: format_reward(completions=completions),
+-            "reasoning_steps": lambda prompts, completions, **kwargs: reasoning_steps_reward(completions=completions),
+-            "cosine": lambda prompts, completions, solutions=None, **kwargs: get_cosine_scaled_reward(
+-                min_value_wrong=script_args.cosine_min_value_wrong,
+-                max_value_wrong=script_args.cosine_max_value_wrong,
+-                min_value_correct=script_args.cosine_min_value_correct,
+-                max_value_correct=script_args.cosine_max_value_correct,
+-                max_len=script_args.cosine_max_len,
+-            )(completions=completions, solution=solutions if solutions is not None else [""] * len(completions)),
+-            "repetition_penalty": lambda prompts, completions, **kwargs: get_repetition_penalty_reward(
+-                ngram_size=script_args.repetition_n_grams, max_penalty=script_args.repetition_max_penalty
+-            )(completions=completions),
+-            "length": lambda prompts, completions, solutions=None, **kwargs: len_reward(
+-                prompts=prompts,
+-                completions=completions,
+-                solutions=solutions,
+-                min_tokens=script_args.length_min_tokens if hasattr(script_args, "length_min_tokens") else 100,
+-                target_tokens=script_args.length_target_tokens if hasattr(script_args, "length_target_tokens") else 500,
+-                max_reward=script_args.length_max_reward if hasattr(script_args, "length_max_reward") else 0.8,
+-                reward_curve=script_args.length_reward_curve if hasattr(script_args, "length_reward_curve") else "linear",
+-            ),
+-            "smile_validity": lambda prompts, completions, **kwargs: get_smile_validity_reward(
+-                extract_pattern=r"<answer>(.*?)</answer>", validity_weight=1.0
+-            )(completions=completions),
+-            "smile_similarity": lambda prompts, completions, **kwargs: get_smile_similarity_reward(
+-                extract_pattern=r"<answer>(.*?)</answer>"
+-            )(completions=completions),
++            "tdc_drd2": _mk_tdc("drd2"),
++            "tdc_qed": _mk_tdc("qed"),
++            "tdc_logp": _mk_tdc("logp"),
+             "smile_optimization": lambda prompts, completions, **kwargs: get_smile_optimization_reward(
+-                property_name="logP",
++                property_name=None,
+                 target_direction=None,
+                 reference_smiles=None,
++                similarity_weight=script_args.similarity_weight,
++                property_weight=script_args.property_weight,
++                min_similarity=script_args.min_similarity,
+                 extract_pattern=r"<answer>(.*?)</answer>",
+@@ -440,3 +473,5 @@
+             "structure_optimization": lambda prompts, completions, **kwargs: get_molecular_structure_reward(
+-                extract_pattern=r"<answer>(.*?)</answer>"
++                extract_pattern=r"<answer>(.*?)</answer>",
++                similarity_weight=script_args.similarity_weight,
++                structure_weight=script_args.structure_weight,
+             )(completions=completions, prompts=prompts, **kwargs),
+@@ -465,7 +500,9 @@
+     logger.info("*** Initializing model kwargs ***")
++    _dtype_str = getattr(model_args, "torch_dtype", None) or getattr(model_args, "dtype", None)
+     torch_dtype = (
+-        model_args.torch_dtype if model_args.torch_dtype in ["auto", None] else getattr(torch, model_args.torch_dtype)
+-    )
+-
+-    training_args.gradient_checkpointing = False
++        _dtype_str if _dtype_str in ["auto", None] else getattr(torch, _dtype_str)
++    )
++
++    if os.environ.get("REPO_KEEP_GRADIENT_CHECKPOINTING", "0") != "1":
++        training_args.gradient_checkpointing = False
+     model_kwargs = dict(
+@@ -475,3 +512,2 @@
+         torch_dtype=torch_dtype,
+-        use_cache=False if training_args.gradient_checkpointing else True,
+     )
+@@ -484,18 +520,38 @@
+     #############################
+-    trainer_cls = XGRPOTrainer
+-
+-    trainer = trainer_cls(
+-        model=model_args.model_name_or_path,
+-        # model = model,
+-        reward_funcs=reward_funcs,
+-        reward_func_names=reward_func_names,  
+-        args=training_args,
+-        variant=variant,
+-        train_dataset=dataset[script_args.dataset_train_split],
+-        eval_dataset=dataset[script_args.dataset_test_split]
+-        if training_args.eval_strategy != "no"
+-        else None,
+-        peft_config=get_peft_config(model_args), # LoRA parameter
+-        callbacks=get_callbacks(training_args, model_args),
+-    )
++    if _REPO_USE_V2:
++        _repo_variant = "smiles"
++        trainer = XRePOTrainerV2(
++            model=model_args.model_name_or_path,
++            reward_funcs=reward_funcs,
++            reward_func_names=reward_func_names,
++            args=training_args,
++            variant="pure",
++            process_prm_eps=0.0,
++            process_prm_tau=0.8,
++            process_prm_family="molopt",
++            process_prm_signal="binary",
++            train_dataset=dataset[script_args.dataset_train_split],
++            eval_dataset=dataset[script_args.dataset_test_split]
++            if training_args.eval_strategy != "no"
++            else None,
++            peft_config=get_peft_config(model_args),
++            callbacks=get_callbacks(training_args, model_args),
++            repo_s_loss_weight=float(getattr(script_args, "repo_s_loss_weight", 1.0) or 1.0),
++            repo_variant=getattr(script_args, "repo_variant", None) or _repo_variant,
++        )
++        print(f"[repo.py] trl-0.27 RePO via XRePOTrainerV2 (s_loss=1.0, variant={_repo_variant})", flush=True)
++    else:
++        trainer = XGRPOTrainer(
++            model=model_args.model_name_or_path,
++            reward_funcs=reward_funcs,
++            reward_func_names=reward_func_names,
++            args=training_args,
++            variant=variant,
++            train_dataset=dataset[script_args.dataset_train_split],
++            eval_dataset=dataset[script_args.dataset_test_split]
++            if training_args.eval_strategy != "no"
++            else None,
++            peft_config=get_peft_config(model_args),
++            callbacks=get_callbacks(training_args, model_args),
++        )
+ 
+@@ -522,16 +578,17 @@
+     ##################################
+-    logger.info("*** Save model ***")
+-    trainer.save_model(training_args.output_dir)
+-    logger.info(f"Model saved to {training_args.output_dir}")
+-
+-    # Save everything else on main process
+-    kwargs = {
+-        "dataset_name": script_args.dataset_name,
+-        "tags": ["X-R1"],
+-    }
+-    if trainer.accelerator.is_main_process:
+-        trainer.create_model_card(**kwargs)
+-        # Restore k,v cache for fast inference
+-        trainer.model.config.use_cache = True
+-        trainer.model.config.save_pretrained(training_args.output_dir)
++    if os.environ.get("REPO_SKIP_FINAL_SAVE", "0") == "1":
++        logger.info("*** Skip final model save because REPO_SKIP_FINAL_SAVE=1 ***")
++    else:
++        logger.info("*** Save model ***")
++        trainer.save_model(training_args.output_dir)
++        logger.info(f"Model saved to {training_args.output_dir}")
++
++        kwargs = {
++            "dataset_name": script_args.dataset_name,
++            "tags": ["X-R1"],
++        }
++        if trainer.accelerator.is_main_process:
++            trainer.create_model_card(**kwargs)
++            trainer.model.config.use_cache = True
++            trainer.model.config.save_pretrained(training_args.output_dir)
+ 
+@@ -545,7 +602,8 @@
+     config_cls = GRPOConfig
+-    if variant == "random_mask":
+-        from configs_random_mask import RandomMaskGRPOConfig as config_cls
+ 
+     parser = TrlParser((GRPOScriptArguments, config_cls, ModelConfig))
+-    script_args, training_args, model_args = parser.parse_args_and_config()
++    try:
++        script_args, training_args, model_args = parser.parse_args_and_config(fail_with_unknown_args=False)
++    except TypeError:
++        script_args, training_args, model_args = parser.parse_args_and_config()
+ 

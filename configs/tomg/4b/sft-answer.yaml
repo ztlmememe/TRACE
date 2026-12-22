@@ -1,0 +1,31 @@
+model_name_or_path: Qwen/Qwen3-4B
+model_revision: main
+torch_dtype: bfloat16
+dtype: bfloat16
+attn_implementation: sdpa
+dataset_name: data/tomg
+sft_answer_format: plain
+sft_system_preset: smiles
+sft_max_length: 2048
+bf16: true
+do_eval: false
+eval_strategy: 'no'
+gradient_accumulation_steps: 4
+gradient_checkpointing: true
+gradient_checkpointing_kwargs:
+  use_reentrant: false
+learning_rate: 1.0e-05
+log_level: info
+logging_steps: 5
+logging_strategy: steps
+lr_scheduler_type: cosine
+num_train_epochs: 5
+overwrite_output_dir: false
+per_device_eval_batch_size: 1
+per_device_train_batch_size: 2
+push_to_hub: false
+report_to: none
+save_strategy: epoch
+save_only_model: true
+seed: 42
+warmup_ratio: 0.05

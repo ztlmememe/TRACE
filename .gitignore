@@ -1,0 +1,16 @@
+.runtime/
+data/
+build/
+runs/
+models/
+*.safetensors
+*.pt
+*.bin
+*.pkl
+*.log
+__pycache__/
+*.py[cod]
+.*cache/
+.env*
+.venv/
+wandb/

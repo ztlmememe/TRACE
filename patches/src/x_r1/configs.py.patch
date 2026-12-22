@@ -1,0 +1,90 @@
+--- a/src/x_r1/configs.py
++++ b/src/x_r1/configs.py
+@@ -11,2 +11,19 @@
+     """
++
++    rollout_top_p: float = field(
++        default=1.0,
++        metadata={"help": "vLLM rollout top-p (nucleus). 1.0 = vLLM default (no truncation)."},
++    )
++    rollout_top_k: int = field(
++        default=-1,
++        metadata={"help": "vLLM rollout top-k. -1 = vLLM default (disabled)."},
++    )
++    rollout_min_p: float = field(
++        default=0.0,
++        metadata={"help": "vLLM rollout min-p. 0 = vLLM default (disabled)."},
++    )
++    rollout_repetition_penalty: float = field(
++        default=1.0,
++        metadata={"help": "vLLM rollout repetition_penalty. 1.0 = no penalty; 1.1-1.3 damps token-degeneration loops."},
++    )
+ 
+@@ -33,2 +50,67 @@
+         metadata={"help": ("The project to store runs under.")},
++    )
++    consistency_lambda: float = field(
++        default=0.0,
++        metadata={"help": "Multiplier for RePO-Consistency advantage shaping. 0 disables the consistency path."},
++    )
++    consistency_start_step: int = field(
++        default=0,
++        metadata={"help": "Global step at which consistency shaping starts. Steps before this use lambda=0."},
++    )
++    consistency_warmup_steps: int = field(
++        default=0,
++        metadata={"help": "Linearly ramp consistency lambda over this many steps after consistency_start_step."},
++    )
++    consistency_format: str = field(
++        default="xml",
++        metadata={"help": "Extractor output format for RePO-Consistency: xml or json."},
++    )
++    consistency_extractor_model: Optional[str] = field(
++        default=None,
++        metadata={"help": "Frozen extractor model. Defaults to model_name_or_path when unset."},
++    )
++    consistency_extractor_backend: str = field(
++        default="transformers",
++        metadata={"help": "Extractor backend: transformers (safe default) or vllm (requires a separate process to be safe)."},
++    )
++    consistency_extractor_device: str = field(
++        default="auto",
++        metadata={"help": "Device for the frozen extractor vLLM engine. auto uses the first GPU after training+rollout."},
++    )
++    consistency_extractor_gpu_memory_utilization: float = field(
++        default=0.55,
++        metadata={"help": "vLLM gpu_memory_utilization for the frozen extractor."},
++    )
++    consistency_extractor_max_tokens: int = field(
++        default=512,
++        metadata={"help": "Max new tokens for extractor outputs."},
++    )
++    consistency_extractor_batch_size: int = field(
++        default=0,
++        metadata={"help": "Microbatch size for online extractor generation. 0 means one full global batch."},
++    )
++    consistency_extractor_temperature: float = field(
++        default=0.0,
++        metadata={"help": "Extractor sampling temperature."},
++    )
++    consistency_extractor_top_p: float = field(
++        default=1.0,
++        metadata={"help": "Extractor top_p."},
++    )
++    consistency_telemetry_path: Optional[str] = field(
++        default=None,
++        metadata={"help": "Optional JSONL path for online consistency debug telemetry."},
++    )
++    consistency_telemetry_limit: int = field(
++        default=0,
++        metadata={"help": "Maximum telemetry rows to write. 0 disables row-level telemetry."},
++    )
++    logprob_forward_batch_size: int = field(
++        default=0,
++        metadata={
++            "help": (
++                "Optional microbatch size for model forward passes used to compute token logprobs. "
++                "0 keeps the original full local batch."
++            )
++        },
+     )

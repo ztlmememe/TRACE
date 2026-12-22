@@ -1,0 +1,79 @@
+model_name_or_path: google/gemma-3-12b-it
+model_revision: main
+torch_dtype: bfloat16
+dtype: bfloat16
+attn_implementation: eager
+use_peft: true
+lora_r: 256
+lora_alpha: 512
+lora_dropout: 0.0
+bias: none
+lora_target_modules:
+- q_proj
+- k_proj
+- v_proj
+- o_proj
+- gate_proj
+- up_proj
+- down_proj
+dataset_name: data/tomg
+num_processes: 1
+data_scale: light
+subtask_selection:
+- AddComponent
+- SubComponent
+- DelComponent
+bf16: true
+beta: 0.04
+use_vllm: true
+vllm_mode: server
+vllm_server_host: 127.0.0.1
+vllm_server_port: 8000
+vllm_max_model_length: 1280
+do_eval: false
+eval_strategy: 'no'
+gradient_accumulation_steps: 16
+gradient_checkpointing: true
+gradient_checkpointing_kwargs:
+  use_reentrant: false
+learning_rate: 5.0e-05
+log_level: info
+logging_steps: 1
+logging_strategy: steps
+logprob_forward_batch_size: 1
+lr_scheduler_type: cosine
+max_prompt_length: 256
+num_generations: 4
+max_completion_length: 768
+max_steps: -1
+num_train_epochs: 4
+overwrite_output_dir: false
+per_device_eval_batch_size: 1
+per_device_train_batch_size: 2
+push_to_hub: false
+report_to: none
+save_strategy: epoch
+save_only_model: true
+seed: 42
+warmup_ratio: 0.15
+consistency_lambda: 0.0
+log_rewards: true
+log_reward_breakdown: true
+reward_logging_steps: 1
+reward_funcs:
+- structure_optimization
+reward_weights:
+  structure_optimization: 1.0
+similarity_weight: 0.3
+structure_weight: 0.7
+cosine_min_value_wrong: 0.0
+cosine_max_value_wrong: 0.0
+cosine_min_value_correct: 0.5
+cosine_max_value_correct: 1.0
+cosine_max_len: 2048
+length_min_tokens: 100
+length_target_tokens: 500
+length_max_reward: 0.8
+length_reward_curve: linear
+repetition_n_grams: 4
+repetition_max_penalty: -0.6
