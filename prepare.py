@@ -8,7 +8,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parent
 REV = "af29592875d8c834884d53bc601a6eb4c83a631b"
-DATA_REV = "b11eb43d47176269bacda4e3c6a4fe1d52f29770"
+DATA_REV = "128d2c305790ff3bf1748a56ad41547c0a47f375"
 UPSTREAM = "https://github.com/tmlr-group/RePO.git"
 
 
