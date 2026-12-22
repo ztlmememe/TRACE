@@ -109,7 +109,7 @@ python scripts/merge_lora.py --adapter_dir runs/gemma-rl --out_dir runs/gemma-fi
 - **MUMO** uses ADMET and DRD2 scoring services bound to loopback. In a separate Python 3.10 environment, install `python -m pip install -r requirements-mumo.txt`. From `.runtime/` start `python multiprop_utils/admetModel_api_batch.py` and `python multiprop_utils/drd2Model_api_batch.py` in separate terminals. Use the main environment for training and evaluation. BDP combines BBBP, DRD2 and penalized LogP. BDQ replaces LogP with QED. BPQ combines BBBP, penalized LogP and QED.
 - **TDC** uses curated pairs and their fact records for rendering. Run `python run.py oracles tdc` before reward training or evaluation. It downloads two TDC oracle files from Harvard Dataverse and verifies SHA-256. Set `TDC_ORACLE_DIR` to use an existing copy. To reconstruct the pairs from the original tab-separated files, run `python scripts/tasks/tdc_pairmolgen/build_dataset.py --tasks qed --out build/tdc-pairs`. The builder writes into a separate directory so the released splits remain intact.
 - **Codon** requires separately obtained [CodonBERT data](https://github.com/Sanofi-Public/CodonBERT) under the [artifact license](https://github.com/Sanofi-Public/CodonBERT/blob/master/ARTIFACT_LICENSE.md). Supply the directory containing `train_samples.csv` and `eval.csv`. The builder checks all three splits against the released indices.
-- **Rhea** uses reaction-disjoint partitions. The builder checks each generated training, development and test record against the released data.
+- **Rhea** uses reaction-disjoint partitions. The builder checks the TRACE training records and both evaluation splits against the released data.
 
 ```bash
 python run.py build mumo --task bdq
@@ -123,7 +123,7 @@ python run.py eval rhea --split dev --model runs/rhea-rl --out runs/rhea-dev
 
 ### Codon checkpoint selection
 
-For Table 6, we used the same 119 validation examples (`--split dev`) for TRACE and Answer-only. For each method, we compared the SFT checkpoint and all saved GRPO checkpoints by mean SR×Sim on this split. TRACE scored highest at GRPO step 261 and Answer-only at step 348. We then evaluated both checkpoints on the same 300 held-out test examples (`--split test`).
+For each method, we selected the checkpoint with the highest mean SR×Sim on the same 119 validation examples (`--split dev`). We compared the SFT checkpoint and all saved GRPO checkpoints. TRACE peaked at GRPO step 261 and Answer-only at step 348. Table 6 reports their results on the same 300 held-out test examples (`--split test`).
 
 ## Evaluation and scope
 
