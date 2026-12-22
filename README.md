@@ -12,6 +12,8 @@ Nanyang Technological University, Singapore<br>
 
 TRACE trains a model to state a checkable edit contract before generating an answer. The evaluators compare the contract with the input and generated output independently of task success.
 
+> **Codon release.** We have not obtained separate permission to redistribute CodonBERT data. We provide the construction code and [split indices](https://huggingface.co/datasets/tianle233/TRACE/tree/main/codon/splits) only. We do not release raw or augmented Codon examples or **any Codon model weights**.
+
 ## Evaluate a released checkpoint
 
 Use Linux, Python 3.10, Git, GNU patch and curl. Training and generation require CUDA. Run commands from the repository root.
@@ -89,7 +91,7 @@ python scripts/merge_lora.py --adapter_dir runs/gemma-rl --out_dir runs/gemma-fi
 
 - **MUMO** uses ADMET and DRD2 scoring services bound to loopback. In a separate Python 3.10 environment, install `python -m pip install -r requirements-mumo.txt`. From `.runtime/` start `python multiprop_utils/admetModel_api_batch.py` and `python multiprop_utils/drd2Model_api_batch.py` in separate terminals. Use the main environment for training and evaluation. BDP combines BBBP, DRD2 and penalized LogP. BDQ replaces LogP with QED. BPQ combines BBBP, penalized LogP and QED.
 - **TDC** uses curated pairs and their fact records for rendering. Run `python run.py oracles tdc` before reward training or evaluation. It downloads two TDC oracle files from Harvard Dataverse and verifies SHA-256. Set `TDC_ORACLE_DIR` to use an existing copy. To reconstruct the pairs from the original tab-separated files, run `python scripts/tasks/tdc_pairmolgen/build_dataset.py --tasks qed --out build/tdc-pairs`. The builder writes into a separate directory so the released splits remain intact.
-- **Codon** requires separately obtained [CodonBERT data](https://github.com/Sanofi-Public/CodonBERT) under the [artifact license](https://github.com/Sanofi-Public/CodonBERT/blob/master/ARTIFACT_LICENSE.md). We have not obtained separate permission to redistribute CodonBERT data. We provide only the construction code and split indices for Codon. We exclude raw and augmented examples and all Codon checkpoints. Supply the directory containing `train_samples.csv` and `eval.csv`. The builder checks all three splits against the released indices. Use `--split dev` to select checkpoints before testing. The paper selected TRACE step 261 and Answer step 348. The final TRACE step is a different checkpoint.
+- **Codon** requires separately obtained [CodonBERT data](https://github.com/Sanofi-Public/CodonBERT) under the [artifact license](https://github.com/Sanofi-Public/CodonBERT/blob/master/ARTIFACT_LICENSE.md). Supply the directory containing `train_samples.csv` and `eval.csv`. The builder checks all three splits against the released indices. Use `--split dev` to select checkpoints before testing. The paper selected TRACE step 261 and Answer step 348. The final TRACE step is a different checkpoint.
 - **Rhea** uses reaction-disjoint partitions. The builder checks each generated training, development and test record against the released data.
 
 ```bash
