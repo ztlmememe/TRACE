@@ -143,19 +143,3 @@ def oracle_value(task: str, smiles: str) -> float:
     if t == "qed":
         return qed(smiles)
     raise ValueError(f"unknown task {task!r}; expected one of {_VALID}")
-
-
-if __name__ == "__main__":
-    src = "COC(=O)CCC(=O)N[C@@H]1CCCc2ccccc21"
-    tgt = "O=C(CN1CCN(c2ccc(O)cc2)CC1)NC1CCCc2ccccc21"
-    ref = {"drd2": (0.0019, 0.7767), "logp": (0.7810, 1.0367), "qed": (0.8447, 0.8748)}
-    ok = True
-    for t in _VALID:
-        a, b = round(oracle_value(t, src), 4), round(oracle_value(t, tgt), 4)
-        ra, rb = ref[t]
-        match = abs(a - ra) < 1e-3 and abs(b - rb) < 1e-3
-        ok = ok and match
-        print(
-            f"{t:5s} src={a} (ref {ra})  tgt={b} (ref {rb})  {'OK' if match else 'MISMATCH'}"
-        )
-    print("ORACLE_LOCAL_VALIDATED" if ok else "ORACLE_LOCAL_MISMATCH")

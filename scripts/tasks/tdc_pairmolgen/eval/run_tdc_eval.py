@@ -150,12 +150,9 @@ def _tanimoto(smi_a, smi_b):
 
 
 def _load_sa_scorer():
-    try:
-        from tdc.chem_utils.oracle.oracle import SA
+    from oracle_local import _sa_score
 
-        return SA
-    except Exception:
-        return None
+    return lambda smiles: _sa_score(Chem.MolFromSmiles(smiles))
 
 
 def _largest_ring_penalty(mol):

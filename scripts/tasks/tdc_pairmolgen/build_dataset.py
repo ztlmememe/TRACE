@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import csv
 import json
 import sys
 from collections import defaultdict
@@ -23,12 +24,10 @@ from audit import audit_trace_rows
 
 
 def _load_raw_pairs(task: str) -> list[tuple[str, str]]:
-    from tdc.metadata import molgenpaired_dataset_names as DN
-    from tdc.utils.load import download_wrapper, pd_load
-
-    name = download_wrapper(task, spec.RAW_DIR, DN)
-    df = pd_load(name, spec.RAW_DIR)
-    return [(str(a), str(b)) for a, b in df.values]
+    with (Path(spec.RAW_DIR) / f"{task}.tab").open(newline="") as f:
+        return [
+            (row["input"], row["output"]) for row in csv.DictReader(f, delimiter="\t")
+        ]
 
 
 def _prompt(task: str, source_canon: str) -> str:
@@ -186,7 +185,12 @@ def main() -> None:
         action="store_true",
         help="tiny build (40 train / 20 test), no file output",
     )
+    ap.add_argument("--out", type=Path, default=Path("build/tdc-pairs"))
     args = ap.parse_args()
+    spec.TRAIN_DIR = args.out / "train"
+    spec.TEST_DIR = args.out / "test"
+    spec.AUDIT_DIR = args.out / "checks"
+    spec.TRACE_DIR = args.out / "repo"
 
     n_train, n_test, out = args.n_train, args.n_test, True
     if args.smoke:

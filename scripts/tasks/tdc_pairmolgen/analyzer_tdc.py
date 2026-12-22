@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import os
 import sys
-from functools import lru_cache
+
 from pathlib import Path
 
 from rdkit import Chem, DataStructs, RDLogger
@@ -45,27 +45,6 @@ _PHARM_QUERIES = {
 }
 
 
-@lru_cache(maxsize=1)
-def _drd2_oracle():
-    from tdc import Oracle
-
-    cwd = os.getcwd()
-    try:
-        os.chdir(Path(ORACLE_DIR).parent)
-        orc = Oracle(name="DRD2")
-        orc("CCO")
-    finally:
-        os.chdir(cwd)
-    return orc
-
-
-@lru_cache(maxsize=1)
-def _penalized_logp_fn():
-    from tdc.chem_utils import penalized_logp
-
-    return penalized_logp
-
-
 def oracle_value(task: str, canon_smiles: str) -> float:
     from oracle_local import oracle_value as _local_oracle
 
@@ -88,7 +67,7 @@ def oracle_version(task: str) -> str:
     if task == "drd2":
         import hashlib
 
-        pkl = Path(ORACLE_DIR) / "drd2_current.pkl"
+        pkl = Path(os.environ.get("TDC_ORACLE_DIR", ORACLE_DIR)) / "drd2_current.pkl"
         h = (
             hashlib.sha256(pkl.read_bytes()).hexdigest()[:16]
             if pkl.exists()
