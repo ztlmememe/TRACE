@@ -108,7 +108,7 @@ python scripts/merge_lora.py --adapter_dir runs/gemma-rl --out_dir runs/gemma-fi
 
 - **MUMO** uses ADMET and DRD2 scoring services bound to loopback. In a separate Python 3.10 environment, install `python -m pip install -r requirements-mumo.txt`. From `.runtime/` start `python multiprop_utils/admetModel_api_batch.py` and `python multiprop_utils/drd2Model_api_batch.py` in separate terminals. Use the main environment for training and evaluation. BDP combines BBBP, DRD2 and penalized LogP. BDQ replaces LogP with QED. BPQ combines BBBP, penalized LogP and QED.
 - **TDC** uses curated pairs and their fact records for rendering. Run `python run.py oracles tdc` before reward training or evaluation. It downloads two TDC oracle files from Harvard Dataverse and verifies SHA-256. Set `TDC_ORACLE_DIR` to use an existing copy. To reconstruct the pairs from the original tab-separated files, run `python scripts/tasks/tdc_pairmolgen/build_dataset.py --tasks qed --out build/tdc-pairs`. The builder writes into a separate directory so the released splits remain intact.
-- **Codon** requires separately obtained [CodonBERT data](https://github.com/Sanofi-Public/CodonBERT) under the [artifact license](https://github.com/Sanofi-Public/CodonBERT/blob/master/ARTIFACT_LICENSE.md). Supply the directory containing `train_samples.csv` and `eval.csv`. The builder checks all three splits against the released indices. Use `--split dev` to select checkpoints before testing. The paper selected TRACE step 261 and Answer step 348. The final TRACE step is a different checkpoint.
+- **Codon** requires separately obtained [CodonBERT data](https://github.com/Sanofi-Public/CodonBERT) under the [artifact license](https://github.com/Sanofi-Public/CodonBERT/blob/master/ARTIFACT_LICENSE.md). Supply the directory containing `train_samples.csv` and `eval.csv`. The builder checks all three splits against the released indices.
 - **Rhea** uses reaction-disjoint partitions. The builder checks each generated training, development and test record against the released data.
 
 ```bash
@@ -120,6 +120,10 @@ python run.py train rhea --stage sft --out runs/rhea-sft
 python run.py train rhea --stage grpo --model runs/rhea-sft --out runs/rhea-rl
 python run.py eval rhea --split dev --model runs/rhea-rl --out runs/rhea-dev
 ```
+
+### Codon checkpoint selection
+
+For Table 6, we used the same 119 validation examples (`--split dev`) for TRACE and Answer-only. For each method, we compared the SFT checkpoint and all saved GRPO checkpoints by mean SR×Sim on this split. TRACE scored highest at GRPO step 261 and Answer-only at step 348. We then evaluated both checkpoints on the same 300 held-out test examples (`--split test`).
 
 ## Evaluation and scope
 
@@ -155,6 +159,6 @@ The [MIT + NO CLAUDE license](LICENSE) applies to our original code and configur
 
 ## Acknowledgments
 
-We thank the authors of RePO, TOMG-Bench, MuMOInstruct, TDC, CodonBERT and Rhea. We acknowledge support from Singapore's Ministry of Education, National Research Foundation, AI Singapore, A*STAR and Nanyang Technological University, and computing resources from the [National Supercomputing Centre, Singapore](https://www.nscc.sg).
+TRACE builds on [RePO](https://github.com/tmlr-group/RePO) and uses data from [TOMG-Bench](https://github.com/phenixace/TOMG-Bench), [MuMOInstruct](https://huggingface.co/datasets/NingLab/MuMOInstruct), [TDC](https://tdcommons.ai/generation_tasks/pairmolgen/), [CodonBERT](https://github.com/Sanofi-Public/CodonBERT), and [Rhea](https://www.rhea-db.org/). We thank the teams behind these projects for sharing their code and data.
 
-Thanks to Codex and GPT-6.3 Astra for helping me prepare the code and data for this release. Across several conversations, I cross-checked both against the original codebase, the paper, and data from earlier experiments. If you spot a mistake, please [let me know on GitHub](https://github.com/ztlmememe/TRACE/issues). I’ll do my best to fix it.
+Thanks to Codex and GPT-6.3 Astra for helping me prepare the code and data for this release. Across several conversations, I cross-checked both against the original codebase, the paper, and data from earlier experiments. If you spot a mistake, please [open an issue](https://github.com/ztlmememe/TRACE/issues). I’ll do my best to fix it.
