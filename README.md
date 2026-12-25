@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="https://openreview.net/forum?id=Dy3RZfaeEs"><img alt="ICLR 2027 paper on OpenReview" src="https://img.shields.io/badge/ICLR_2027-Paper-2865A6"></a>
+  <a href="https://arxiv.org/abs/2612.40379"><img alt="ICLR 2027 paper on arXiv, 2612.40379" src="https://img.shields.io/badge/ICLR_2027-arXiv%3A_2612.40379-B31B1B"></a>
   <a href="https://huggingface.co/tianle233/TRACE"><img alt="Checkpoints on Hugging Face" src="https://img.shields.io/badge/Checkpoints-007C78?logo=huggingface"></a>
   <a href="https://huggingface.co/datasets/tianle233/TRACE"><img alt="Datasets on Hugging Face" src="https://img.shields.io/badge/Datasets-B54E20?logo=huggingface"></a>
 </p>
@@ -138,12 +138,14 @@ The [MIT + NO CLAUDE license](LICENSE) applies to our original code and configur
 ## Citation
 
 ```bibtex
-@inproceedings{zhang2027trace,
+@misc{zhang2026sayverifiablereasoningscientific,
   title={Do What You Say: Towards Verifiable Reasoning for Scientific Editing},
-  author={Zhang, Tianle and Fang, Wanlong and Zhu, Jiaqi and Tao, Wen and Tang, Ying-Peng and Chan, Alvin},
-  booktitle={International Conference on Learning Representations},
-  year={2027},
-  url={https://openreview.net/forum?id=Dy3RZfaeEs}
+  author={Tianle Zhang and Wanlong Fang and Jiaqi Zhu and Wen Tao and Ying-Peng Tang and Alvin Chan},
+  year={2026},
+  eprint={2612.40379},
+  archivePrefix={arXiv},
+  primaryClass={cs.AI},
+  url={https://arxiv.org/abs/2612.40379},
 }
 ```
 
